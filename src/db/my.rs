@@ -184,8 +184,9 @@ impl My {
         {
             let g = |i: usize| r.get(i).cloned().flatten();
             let mut ty = g(1).unwrap_or_default();
-            if let Some(x) = g(6).filter(|x| !x.is_empty()) {
-                ty += &format!(" {x}");
+            let extra = g(6).unwrap_or_default();
+            if !extra.is_empty() {
+                ty += &format!(" {extra}");
             }
             meta.columns.push(ColumnInfo {
                 name: g(0).unwrap_or_default(),
@@ -195,6 +196,7 @@ impl My {
                 pk: g(4).as_deref() == Some("PRI"),
                 fk: None,
                 comment: g(5).filter(|c| !c.is_empty()),
+                generated: extra.contains("GENERATED"),
             });
         }
         for r in self

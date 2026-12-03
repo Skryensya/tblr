@@ -116,6 +116,7 @@ impl Demo {
                         pk: r.get::<_, i64>(5)? > 0,
                         fk: None,
                         comment: None,
+                        generated: false,
                     })
                 })
                 .map_err(err)?;

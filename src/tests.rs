@@ -326,3 +326,144 @@ fn snapshot() {
     t.app.new_connection(Some("postgres://app@db.example.com:5432/tienda"));
     show("nueva conexión", &mut t.app, 120, 32);
 }
+
+/// Against the company database of dev/ (TBLR_LIVE=1): every table of every schema, in each of its views, and the
+/// flows that only a real server shows.
+#[test]
+fn live_company_database() {
+    if std::env::var_os("TBLR_LIVE").is_none() {
+        return;
+    }
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    config::test_home();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut app = App::new(rt.handle().clone(), false);
+    app.w = 130;
+    app.h = 36;
+    let p = Profile { id: "empresa".into(), name: "Empresa".into(), engine: Engine::Postgres, host: "127.0.0.1".into(), port: 55432, user: "postgres".into(), database: "empresa".into(), ..Default::default() };
+    crate::secret::save("empresa", "secreto").unwrap(); // another database connects again with the saved one
+    let token = app.new_token();
+    app.connect_with(p.clone(), Some("secreto".into()), false, token);
+    wait(&mut app, |a| a.screen == Screen::Work && a.tree.loaded);
+    assert_eq!(app.tree.schemas.len(), 6, "{:?}", app.tree.schemas.iter().map(|s| &s.name).collect::<Vec<_>>());
+
+    // the search finds a table in a closed schema
+    key(&mut app, KeyCode::Char('/'));
+    typ(&mut app, "movim");
+    wait(&mut app, |a| a.loading_tables.is_empty());
+    let f = frame(&mut app, 130, 36);
+    assert!(f.contains("movimientos"), "{f}");
+    key(&mut app, KeyCode::Esc);
+
+    // every table, every view
+    let all: Vec<(String, String)> = app.tree.schemas.iter().flat_map(|s| s.tables.iter().flatten().map(move |t| (s.name.clone(), t.name.clone()))).collect();
+    assert!(all.len() >= 28, "{} tables", all.len());
+    let mut problems = Vec::new();
+    for (s, t) in &all {
+        app.open_table(s, t, None);
+        wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading && (tt.meta.is_some() || tt.error.is_some())));
+        if let Some(TabKind::Table(tt)) = app.current().map(|t| &t.kind) {
+            if let Some(e) = &tt.error {
+                problems.push(format!("{s}.{t}: {e}"));
+            }
+        }
+        for v in View::ALL {
+            set_view(&mut app, v);
+            let f = frame(&mut app, 130, 36);
+            assert_eq!(f.lines().count(), 36);
+        }
+        set_view(&mut app, View::Data);
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    // JSON laid out in the viewer
+    app.open_table("inventario", "productos", None);
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading && !tt.grid.rows.is_empty()));
+    let col = match app.current().map(|t| &t.kind) {
+        Some(TabKind::Table(tt)) => tt.grid.columns.iter().position(|c| c == "atributos").unwrap(),
+        _ => panic!(),
+    };
+    app.grid_mut().unwrap().col = col;
+    app.view_cell();
+    let v = app.viewer.as_ref().unwrap();
+    assert!(v.json && v.lines.iter().any(|l| l.starts_with("  \"")), "{:?}", v.lines);
+    let f = frame(&mut app, 130, 36);
+    assert!(f.contains("  \"dimensiones\": {") || f.contains("\"dimensiones\""), "{f}");
+    app.viewer = None;
+
+    // the odd names save
+    app.open_table("public", "Clientes VIP", None);
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading && !tt.grid.rows.is_empty()));
+    let id = app.current_id().unwrap();
+    let (r, c) = (0, 1);
+    let value = format!("editado-{}", config::now_secs());
+    app.set_cell(id, r, c, Some(value.clone()));
+    let sql = app.pending_sql(id);
+    assert!(sql[0].starts_with(&format!("UPDATE \"public\".\"Clientes VIP\" SET \"user\" = '{value}' WHERE \"Cliente\" = ")), "{sql:?}");
+    app.save_edits();
+    app.press_modal(1);
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if tt.grid.pending.is_empty() && !tt.loading));
+    assert!(!app.note.as_ref().unwrap().err, "{}", app.note.as_ref().unwrap().text);
+
+    // a generated column isn't offered for editing: it says why
+    app.open_table("ventas", "facturas", None);
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading && !tt.grid.rows.is_empty()));
+    let iva = match app.current().map(|t| &t.kind) {
+        Some(TabKind::Table(tt)) => tt.grid.columns.iter().position(|c| c == "iva").unwrap(),
+        _ => panic!(),
+    };
+    app.grid_mut().unwrap().col = iva;
+    app.edit_cell();
+    assert!(app.prompt.is_none());
+    assert!(app.note.as_ref().unwrap().text.contains("columna calculada"), "{}", app.note.as_ref().unwrap().text);
+
+    // a change the server refuses: nothing is saved and the edit stays marked
+    let id = app.current_id().unwrap();
+    let neto = match app.current().map(|t| &t.kind) {
+        Some(TabKind::Table(tt)) => tt.grid.columns.iter().position(|c| c == "neto").unwrap(),
+        _ => panic!(),
+    };
+    app.set_cell(id, 0, neto, Some("no es un número".into()));
+    app.save_edits();
+    app.press_modal(1);
+    wait(&mut app, |a| a.note.as_ref().is_some_and(|n| n.err));
+    println!("rechazado: {}", app.note.as_ref().unwrap().text);
+    assert!(matches!(app.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if tt.grid.pending.len() == 1));
+    app.undo_edit();
+
+    // a filter with a mistake says so, and F takes it away
+    app.open_table("ventas", "pedidos", None);
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading && tt.meta.is_some()));
+    let id = app.current_id().unwrap();
+    app.set_filter(id, "estado = 'nada'".into());
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading && tt.error.is_some()));
+    let f = frame(&mut app, 130, 36);
+    println!("{}", f.lines().take(6).collect::<Vec<_>>().join("\n"));
+    app.run_cmd(crate::cmds::Cmd::ClearFilter);
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading && tt.error.is_none() && !tt.grid.rows.is_empty()));
+
+    // another database of the server, and back
+    app.switch_database("tienda".into());
+    wait(&mut app, |a| a.sess.as_ref().is_some_and(|s| s.info.database == "tienda") && a.tree.loaded);
+    app.disconnect();
+
+    // the read-only user: rrhh can't be opened, tickets can be changed, the rest only read
+    let mut lector = p.clone();
+    lector.id = "lector".into();
+    lector.user = "lector_empresa".into();
+    let token = app.new_token();
+    app.connect_with(lector, Some("lector".into()), false, token);
+    wait(&mut app, |a| a.screen == Screen::Work && a.tree.loaded);
+    app.load_all_tables();
+    wait(&mut app, |a| a.loading_tables.is_empty());
+    let writable: Vec<String> = app.tree.schemas.iter().flat_map(|s| s.tables.iter().flatten().filter(|t| t.writable).map(move |t| format!("{}.{}", s.name, t.name))).collect();
+    assert_eq!(writable, vec!["soporte.tickets"]);
+    app.open_table("rrhh", "empleados", None);
+    wait(&mut app, |a| matches!(a.current().map(|t| &t.kind), Some(TabKind::Table(tt)) if !tt.loading));
+    let err = match app.current().map(|t| &t.kind) {
+        Some(TabKind::Table(tt)) => tt.error.clone(),
+        _ => None,
+    };
+    println!("rrhh: {err:?}");
+    assert!(err.as_deref().is_some_and(|e| e.contains("permiso")), "{err:?}");
+}

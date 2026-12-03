@@ -170,7 +170,7 @@ impl Pg {
             .rows(&format!(
                 "select a.attname, format_type(a.atttypid, a.atttypmod), (not a.attnotnull)::text, pg_get_expr(d.adbin, d.adrelid), \
                  coalesce((select true from pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), false)::text, \
-                 col_description(a.attrelid, a.attnum) \
+                 col_description(a.attrelid, a.attnum), (a.attgenerated <> '' or a.attidentity = 'a')::text \
                  from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum \
                  where a.attrelid = {reg} and a.attnum > 0 and not a.attisdropped order by a.attnum"
             ))
@@ -186,6 +186,7 @@ impl Pg {
                 pk: g(4).as_deref() == Some("true"),
                 fk: None,
                 comment: g(5),
+                generated: g(6).as_deref() == Some("true"),
             });
         }
         let idx = self

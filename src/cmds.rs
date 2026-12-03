@@ -318,6 +318,7 @@ impl App {
             Cmd::SearchTree => {
                 self.focus = Focus::Tree;
                 self.tree.filtering = true;
+                self.load_all_tables();
             }
             Cmd::Connections => self.try_quit(|a| a.disconnect()),
             Cmd::Databases => self.ask_databases(),
@@ -391,14 +392,14 @@ impl App {
         }
         let col = g.columns.get(g.col).cloned().unwrap_or_default();
         let v = g.current().map(String::from);
-        let text = match &v {
-            None => "NULL".to_string(),
+        let (text, json) = match &v {
+            None => ("NULL".to_string(), false),
             Some(s) => match serde_json::from_str::<serde_json::Value>(s) {
-                Ok(j) if j.is_object() || j.is_array() => serde_json::to_string_pretty(&j).unwrap_or(s.clone()),
-                _ => s.clone(),
+                Ok(j) if j.is_object() || j.is_array() => (serde_json::to_string_pretty(&j).unwrap_or(s.clone()), true),
+                _ => (s.clone(), false),
             },
         };
         let lines = text.lines().map(crate::db::clean).collect();
-        self.viewer = Some(crate::app::Viewer { title: format!("{col} · fila {}", g.row + 1), lines, top: 0, copy: v.unwrap_or_else(|| "NULL".into()) });
+        self.viewer = Some(crate::app::Viewer { title: format!("{col} · fila {}", g.row + 1), json, lines, top: 0, copy: v.unwrap_or_else(|| "NULL".into()) });
     }
 }

@@ -56,6 +56,8 @@ pub struct ColumnInfo {
     pub pk: bool,
     pub fk: Option<String>,
     pub comment: Option<String>,
+    /// The database fills it (a generated column): it can't be edited.
+    pub generated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

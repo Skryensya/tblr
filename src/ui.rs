@@ -49,7 +49,7 @@ fn fill(buf: &mut Buffer, r: Rect, st: Style) {
     for y in r.top()..r.bottom() {
         for x in r.left()..r.right() {
             if let Some(c) = buf.cell_mut(Position::new(x, y)) {
-                c.set_symbol(" ");
+                c.reset(); // nothing of what was below: colors, underlines, the fade
                 c.set_style(st);
             }
         }
@@ -109,25 +109,33 @@ fn button(buf: &mut Buffer, x: u16, y: u16, label: &str, tone: Tone, on: bool) -
     r
 }
 
+/// Breaks text at spaces into rows of at most w cells. A line's indent stays on each of its rows (laid-out JSON
+/// keeps its shape).
 fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut out = Vec::new();
     for para in s.split('\n') {
+        let body = para.trim_start_matches(' ');
+        let indent = " ".repeat((para.len() - body.len()).min(w / 2));
+        let room = w.saturating_sub(indent.len()).max(1);
         let mut line = String::new();
-        for word in para.split(' ') {
-            if !line.is_empty() && line.width() + 1 + word.width() > w {
-                out.push(std::mem::take(&mut line));
+        let push = |line: &mut String, out: &mut Vec<String>| out.push(format!("{indent}{}", std::mem::take(line)));
+        for word in body.split(' ') {
+            if !line.is_empty() && line.width() + 1 + word.width() > room {
+                push(&mut line, &mut out);
             }
             if !line.is_empty() {
                 line.push(' ');
             }
             line.push_str(word);
-            while line.width() > w && w > 0 {
-                let cut_at = line.char_indices().nth(w).map(|(b, _)| b).unwrap_or(line.len());
-                out.push(line[..cut_at].to_string());
-                line = line[cut_at..].to_string();
+            while line.width() > room {
+                let cut_at = line.char_indices().nth(room).map(|(b, _)| b).unwrap_or(line.len());
+                let rest = line[cut_at..].to_string();
+                line.truncate(cut_at);
+                push(&mut line, &mut out);
+                line = rest;
             }
         }
-        out.push(line);
+        push(&mut line, &mut out);
     }
     out
 }
@@ -191,6 +199,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             fade(buf);
             cursor = None;
             help(buf, app);
+        }
+        if app.modal.is_some() || app.prompt.is_some() || app.picker.is_some() || app.viewer.is_some() || app.menu.is_some() || app.help.is_some() {
+            let y = area.height - 1;
+            fill(buf, Rect::new(0, y, area.width, 1), Style::default());
+            let hs = work_hints(app);
+            let pairs: Vec<(&str, &str)> = hs.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
+            hints(buf, y, area.width, &pairs);
         }
     }
     if let Some((x, y)) = cursor {
@@ -571,7 +586,13 @@ fn tree(buf: &mut Buffer, app: &mut App, r: Rect, cursor: &mut Option<(u16, u16)
     }
     let rows = app.tree.rows();
     if rows.is_empty() {
-        let msg = if app.tree.filter.is_empty() { "No hay esquemas que puedas ver" } else { "Nada coincide" };
+        let msg = if app.tree.filter.is_empty() {
+            "No hay esquemas que puedas ver"
+        } else if !app.loading_tables.is_empty() {
+            "Buscando en todos los esquemas…"
+        } else {
+            "Nada coincide"
+        };
         put(buf, list.x + 2, list.y + 1, list.width.saturating_sub(3), msg, dim());
         return;
     }
@@ -615,7 +636,7 @@ fn tree(buf: &mut Buffer, app: &mut App, r: Rect, cursor: &mut Option<(u16, u16)
                 parts.extend(highlight(&t.name, &q, nst, nst.fg(th().accent).add_modifier(Modifier::UNDERLINED)));
                 let end = spans(buf, x, y, w, &parts);
                 let mut right = String::new();
-                if !t.writable && !app.read_only() {
+                if !t.writable && !t.view && !app.read_only() {
                     right = glyph().lock.trim_end().to_string();
                 }
                 if !right.is_empty() && end + 2 < x + w {
@@ -624,7 +645,7 @@ fn tree(buf: &mut Buffer, app: &mut App, r: Rect, cursor: &mut Option<(u16, u16)
             }
             TreeRow::Note(i) => {
                 let s = &app.tree.schemas[i];
-                let msg = if s.tables.is_none() { "cargando…" } else { "sin tablas" };
+                let msg = if s.tables.is_none() || app.loading_tables.contains(&s.name) { "cargando…" } else { "sin tablas" };
                 put(buf, x + 4, y, w.saturating_sub(4), msg, base.fg(th().dim));
             }
         }
@@ -725,7 +746,7 @@ fn table_tab(buf: &mut Buffer, t: &mut TableTab, r: Rect, focused: bool, ro: boo
         (None, Some(e)) if t.filter.is_empty() => format!("~{}", about(e)),
         _ => "…".into(),
     };
-    if t.view() == View::Data {
+    if t.view() == View::Data && t.error.is_none() {
         info.push((if t.more || t.count.is_some_and(|c| c as usize > loaded) { format!("{} de {total} filas", thousands(loaded as i64)) } else { format!("{total} filas") }, dim()));
     }
     if (!t.writable || ro) && !t.is_view {
@@ -799,6 +820,9 @@ fn structure_lines(t: &TableTab) -> Vec<Styled> {
             ("  ".into(), text())
         };
         let mut notes = Vec::new();
+        if c.generated {
+            notes.push("calculada".into());
+        }
         if let Some(d) = &c.default {
             notes.push(d.clone());
         }
@@ -1270,8 +1294,47 @@ fn viewer(buf: &mut Buffer, app: &mut App) {
     let n = inner.height as usize;
     v.top = v.top.min(lines.len().saturating_sub(n));
     for (i, l) in lines.iter().skip(v.top).take(n).enumerate() {
-        put(buf, inner.x + 2, inner.y + i as u16, inner.width.saturating_sub(4), l, if v.copy == "NULL" && l == "NULL" { dim() } else { text() });
+        let y = inner.y + i as u16;
+        if v.json {
+            spans(buf, inner.x + 2, y, inner.width.saturating_sub(4), &json_line(l));
+        } else {
+            put(buf, inner.x + 2, y, inner.width.saturating_sub(4), l, if v.copy == "NULL" && l == "NULL" { dim() } else { text() });
+        }
     }
+}
+
+/// A line of laid-out JSON in colors: keys in the accent, strings, numbers and true/false/null each in theirs.
+fn json_line(l: &str) -> Styled {
+    let t = th();
+    let mut out: Styled = Vec::new();
+    let cs: Vec<char> = l.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '"' {
+            let mut j = i + 1;
+            while j < cs.len() && cs[j] != '"' {
+                j += if cs[j] == '\\' { 2 } else { 1 };
+            }
+            let j = (j + 1).min(cs.len());
+            let s: String = cs[i..j].iter().collect();
+            let key = cs[j..].iter().find(|c| !c.is_whitespace()) == Some(&':');
+            out.push((s, if key { accent() } else { theme::fg(t.string) }));
+            i = j;
+        } else if c == '-' || c.is_ascii_digit() {
+            let j = (i + 1..cs.len()).find(|&k| !(cs[k].is_ascii_alphanumeric() || matches!(cs[k], '.' | '+' | '-'))).unwrap_or(cs.len());
+            out.push((cs[i..j].iter().collect(), theme::fg(t.number)));
+            i = j;
+        } else if c.is_alphabetic() {
+            let j = (i..cs.len()).find(|&k| !cs[k].is_alphabetic()).unwrap_or(cs.len());
+            out.push((cs[i..j].iter().collect(), theme::fg(t.keyword)));
+            i = j;
+        } else {
+            out.push((c.to_string(), if c.is_whitespace() { text() } else { dim() }));
+            i += 1;
+        }
+    }
+    out
 }
 
 fn menu(buf: &mut Buffer, app: &mut App) {
@@ -1385,4 +1448,21 @@ fn help(buf: &mut Buffer, app: &mut App) {
     let mut top = app.help.unwrap_or(0);
     scroll_lines(buf, Rect::new(inner.x, inner.y + 1, inner.width, inner.height.saturating_sub(1)), &lines, &mut top);
     app.help = Some(top);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wrap_keeps_the_indent() {
+        assert_eq!(super::wrap("{\n  \"a\": [\n    1\n  ]\n}", 40), vec!["{", "  \"a\": [", "    1", "  ]", "}"]);
+        assert_eq!(super::wrap("    uno dos tres", 12), vec!["    uno dos", "    tres"]);
+    }
+
+    #[test]
+    fn json_in_colors() {
+        let l = super::json_line("  \"color\": \"rojo\",");
+        let texts: Vec<&str> = l.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(texts.contains(&"\"color\"") && texts.contains(&"\"rojo\""), "{texts:?}");
+        assert_ne!(l.iter().find(|x| x.0 == "\"color\"").unwrap().1, l.iter().find(|x| x.0 == "\"rojo\"").unwrap().1, "keys and values differ");
+    }
 }

@@ -360,6 +360,7 @@ impl Picker {
 
 pub struct Viewer {
     pub title: String,
+    pub json: bool,
     pub lines: Vec<String>,
     pub top: usize,
     pub copy: String,
@@ -465,6 +466,10 @@ pub struct App {
     pub focus: Focus,
     pub tree_w: u16,
     pub columns: HashMap<String, Vec<(String, Vec<String>)>>,
+    /// Schemas whose tables are on their way.
+    pub loading_tables: std::collections::HashSet<String>,
+    /// The schemas to open again after the tree reloads.
+    expand_after: Vec<String>,
     pub tx_open: bool,
     waiting: HashMap<u64, Wait>,
     next_tab: u64,
@@ -505,6 +510,11 @@ pub fn copy_text(s: &str) -> Result<(), String> {
     }
     child.wait().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// A note on one row: its lines joined with " · " (a server's message often brings a detail below it).
+fn one_row(s: &str) -> String {
+    s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 /// Thousands with a dot, as in Spanish: 12.345.
@@ -572,6 +582,8 @@ impl App {
             focus: Focus::Tree,
             tree_w,
             columns: HashMap::new(),
+            loading_tables: Default::default(),
+            expand_after: Vec::new(),
             tx_open: false,
             waiting: HashMap::new(),
             next_tab: 0,
@@ -620,17 +632,17 @@ impl App {
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
-        self.note = Some(Note { text: text.into(), err: false, until: Instant::now() + NOTE_FOR });
+        self.note = Some(Note { text: one_row(&text.into()), err: false, until: Instant::now() + NOTE_FOR });
     }
 
     pub fn say_long(&mut self, text: impl Into<String>) {
-        self.note = Some(Note { text: text.into(), err: false, until: Instant::now() + LONG_NOTE });
+        self.note = Some(Note { text: one_row(&text.into()), err: false, until: Instant::now() + LONG_NOTE });
     }
 
     pub fn fail(&mut self, text: impl Into<String>) {
         let text = text.into();
         log_error("pantalla", &text);
-        self.note = Some(Note { text, err: true, until: Instant::now() + LONG_NOTE });
+        self.note = Some(Note { text: one_row(&text), err: true, until: Instant::now() + LONG_NOTE });
     }
 
     pub fn engine(&self) -> Engine {
@@ -780,6 +792,13 @@ impl App {
                     self.ask_trust(k, p);
                     return;
                 }
+                if self.screen == Screen::Work && self.sess.is_none() {
+                    self.screen = Screen::Conns;
+                    self.apply_theme(ConnColor::Ninguno);
+                    if let Some(i) = self.profiles.iter().position(|x| x.id == p.profile.id) {
+                        self.conn_sel = i;
+                    }
+                }
                 match self.form.as_mut() {
                     Some(f) => f.result = Some((msg, true)),
                     None => self.conn_msg = Some((msg, true)),
@@ -851,6 +870,7 @@ impl App {
                 }
             }
             (Wait::Tables(schema), Ok(Out::Tables(ts))) => {
+                self.loading_tables.remove(&schema);
                 if let Some(n) = self.tree.schemas.iter_mut().find(|n| n.name == schema) {
                     n.tables = Some(ts);
                 }
@@ -935,8 +955,24 @@ impl App {
         }
     }
 
-    fn resume_expanded(&self) -> Vec<String> {
-        self.resume.as_ref().map(|r| r.expanded.clone()).unwrap_or_default()
+    /// The schemas to open when the tree comes: those open before a reload, or before a restart.
+    fn resume_expanded(&mut self) -> Vec<String> {
+        let mut v = std::mem::take(&mut self.expand_after);
+        if let Some(r) = &self.resume {
+            v.extend(r.expanded.iter().cloned());
+        }
+        v
+    }
+
+    /// The tables of every schema not loaded yet, so the search finds them in closed schemas too.
+    pub fn load_all_tables(&mut self) {
+        let missing: Vec<String> = self.tree.schemas.iter().filter(|s| s.tables.is_none()).map(|s| s.name.clone()).collect();
+        for s in missing {
+            if let Some(n) = self.tree.schemas.iter_mut().find(|n| n.name == s) {
+                n.tables = Some(Vec::new()); // asked for: not asked again while it comes
+            }
+            self.load_tables(&s);
+        }
     }
 
     /// The columns of a schema's tables, for completion.
@@ -945,6 +981,7 @@ impl App {
     }
 
     pub fn load_tables(&mut self, schema: &str) {
+        self.loading_tables.insert(schema.to_string());
         self.ask(Lane::Meta, Req::Tables { schema: schema.into() }, Wait::Tables(schema.into()));
     }
 
@@ -957,8 +994,7 @@ impl App {
 
     pub fn reload_tree(&mut self) {
         let system = self.settings.show_system;
-        let expanded: Vec<String> = self.tree.schemas.iter().filter(|s| s.expanded).map(|s| s.name.clone()).collect();
-        self.resume = Some(Resume { expanded, ..Default::default() });
+        self.expand_after = self.tree.schemas.iter().filter(|s| s.expanded).map(|s| s.name.clone()).collect();
         self.ask(Lane::Meta, Req::Schemas { system }, Wait::Schemas);
         let schemas: Vec<String> = self.columns.keys().cloned().collect();
         for s in schemas {
@@ -1495,6 +1531,10 @@ impl App {
         }
         let (row, col) = (t.grid.row, t.grid.col);
         let column = t.grid.columns.get(col).cloned().unwrap_or_default();
+        if t.meta.as_ref().is_some_and(|m| m.columns.iter().any(|c| c.name == column && c.generated)) {
+            self.say_long(format!("«{column}» es una columna calculada: la base la llena sola"));
+            return;
+        }
         let ty = t.meta.as_ref().and_then(|m| m.columns.iter().find(|c| c.name == column)).map(|c| c.data_type.clone()).unwrap_or_default();
         let value = t.grid.value(row, col).map(String::from);
         let hint = if ro {
@@ -1812,7 +1852,7 @@ impl App {
             let (s, n) = (t.schema.clone(), t.name.clone());
             self.tree.select_table(&s, &n);
         }
-        self.resume = Some(Resume { expanded: r.expanded, ..Default::default() });
+        self.expand_after = r.expanded;
     }
 
     pub fn restart(&mut self) {
@@ -1880,6 +1920,12 @@ impl App {
             q.popup = None;
             return;
         }
+        // the tables the statement names whose schema's columns haven't come yet: asked for, ready on the next key
+        let unknown: Vec<String> = all_tables
+            .iter()
+            .filter(|(s, t)| !columns.contains_key(s) && c.tables.iter().any(|(n, _)| n == t))
+            .map(|(s, _)| s.clone())
+            .collect();
         let cols_of = |table: &str| -> Vec<String> {
             columns.values().flat_map(|ts| ts.iter()).filter(|(t, _)| t == table).flat_map(|(_, cs)| cs.clone()).collect()
         };
@@ -1954,9 +2000,13 @@ impl App {
         let items: Vec<Suggestion> = scored.into_iter().map(|x| x.1).take(50).collect();
         if items.is_empty() || (items.len() == 1 && fold(&items[0].text) == p) {
             q.popup = None;
-            return;
+        } else {
+            q.popup = Some(Popup { items, sel: 0, start: c.start });
         }
-        q.popup = Some(Popup { items, sel: 0, start: c.start });
+        for s in unknown {
+            self.columns.entry(s.clone()).or_default();
+            self.request_columns(&s);
+        }
     }
 
     /// Tab: puts the chosen suggestion in place of what's typed, quoted when the name needs it.
