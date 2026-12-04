@@ -6,9 +6,10 @@ Hecho con las decisiones de [`../tui-ux`](../tui-ux): se ve como gowa, rymus y g
 
 ## Qué hace
 
+- **Varias conexiones abiertas a la vez**: cada una con su árbol, sus pestañas y su posición. `c` cambia entre ellas o abre otra (las abiertas van primero); arriba se ven todas en su color, la que está en pantalla rellena. `{` `}` pasan a la anterior o la siguiente.
 - **Conexiones** guardadas con nombre, motor, servidor, usuario y base, con un color opcional (en rojo, producción se reconoce en toda la pantalla). Si pegas una dirección `postgres://…` o `mysql://…`, se rellena el formulario entero.
 - **Por SSH**, con el `ssh` de tu sistema: funcionan tus alias de `~/.ssh/config`, `ProxyJump`, `IdentityFile`, el agente y `known_hosts`. Un servidor nuevo muestra su huella antes de conectar. Si el servidor pide contraseña, también se puede guardar.
-- **Permisos**: al conectar, tblr dice si tu usuario puede cambiar datos, y en el árbol marca las tablas que solo puede leer. **Solo lectura** por conexión: la base misma rechaza cualquier cambio (`SET SESSION … READ ONLY`).
+- **Permisos**: al conectar, tblr dice si tu usuario puede cambiar datos, y en el árbol marca las tablas que solo puede leer. **Solo lectura** por conexión: la base rechaza los cambios (`SET SESSION … READ ONLY`) y tblr no ejecuta lo que la volvería de escritura. Protege de errores; para una garantía total, conéctate con un usuario que solo tenga permiso de lectura.
 - **Explorar**: esquemas y tablas, cada una con **Datos**, **Estructura** (tipos, nulos, valores por defecto, llaves), **Índices** y llaves foráneas, y su **DDL**. Las filas se cargan de a 300 al llegar al final; NULL se distingue del texto vacío.
 - **Filtrar** (`f`, un WHERE), **ordenar** por una columna (`o` o un clic en su encabezado) y **contar** las filas.
 - **Editar celdas** (`e`) en tablas con llave primaria. Los cambios quedan marcados hasta guardarlos (`w`), y se guardan juntos en una transacción. Antes de guardar se muestran los UPDATE. Sin permiso, se pueden copiar en vez de ejecutar.
@@ -20,7 +21,19 @@ Hecho con las decisiones de [`../tui-ux`](../tui-ux): se ve como gowa, rymus y g
   - Marca en el editor dónde está el error.
 - **Protecciones**: un UPDATE o DELETE sin WHERE, DROP o TRUNCATE preguntan antes, con Cancelar elegido. Para un DROP DATABASE o DROP SCHEMA hay que escribir el nombre. Si dejas una transacción abierta (con BEGIN), se ve arriba, y salir pregunta antes.
 - **Historial** de lo que ejecutaste por conexión, y **consultas guardadas** con nombre (`h`).
-- **Exportar** (`x`) a CSV, JSON, INSERT o Markdown, al portapapeles o a un archivo. Nunca sobrescribe un archivo, y en el CSV lo que se ejecutaría como fórmula queda como texto.
+- **Exportar** (`x`) a CSV, JSON, INSERT o Markdown, al portapapeles. En el CSV, lo que se ejecutaría como fórmula queda como texto.
+- **Dumps en segundo plano**: guardar en un archivo todas las filas de una tabla (con su filtro y su orden), el resultado de una consulta o toda la base. Mientras corren puedes seguir trabajando, o cambiar y cerrar conexiones; arriba se ve cómo van (`⠋ dump 45 %`) y cómo terminaron (`✓ dump listo`, `✗ un dump falló`), y `D` los lista: barra, filas, MB, cuánto falta y en qué tabla va, o por qué falló.
+  - **Una tabla**: trae todas sus filas aunque en pantalla haya 300, en tandas de 1000; la memoria no crece con el tamaño.
+  - **Una consulta**: si su resultado está entero, guarda eso. Si se cortó en 10.000 filas y solo lee, la vuelve a ejecutar aparte para traerlas todas. Si cambia datos, no la repite y guarda solo lo que llegó.
+  - **Toda la base** (`x` sobre un esquema, o `m`): un SQL que la reconstruye en una base vacía, con `psql` o `mysql`. Incluye:
+    - las tablas, con sus filas en INSERT de 100;
+    - las vistas, cada una después de las que lee, y en PostgreSQL las materializadas;
+    - los índices y las llaves;
+    - en PostgreSQL, además, las secuencias en el valor en que iban, los tipos propios (enums, dominios, compuestos) y las extensiones.
+
+    No incluye funciones, triggers ni permisos.
+  - **Coherencia**: todo sale de una sola foto de la base, aunque mientras tanto alguien escriba.
+  - **El archivo**: se escribe como `nombre.part` y recibe su nombre solo cuando está completo. Si falla o lo detienes (`x` en la lista), no queda nada a medias. Nunca sobrescribe un archivo, y si la carpeta no se puede escribir, el campo lo dice antes de empezar.
 - **Borradores**: lo que escribes en cada consulta se guarda solo y vuelve al reconectar.
 - `ctrl r` reinicia en el sitio, con la misma conexión, las mismas pestañas y la misma pestaña elegida.
 
@@ -58,10 +71,11 @@ Con SSH, el **Host** de la base es el que ve el servidor SSH: casi siempre `loca
 | `⏎` · `y` · `Y` | ver la celda entera · copiar la celda · copiar la fila |
 | `e` · `w` · `u` | editar la celda · guardar los cambios · deshacer un cambio |
 | `f` · `F` · `o` | filtrar · quitar el filtro · ordenar por la columna |
-| `x` · `m` | exportar · menú de la celda (o clic derecho) |
+| `x` · `m` | exportar o guardar las filas (sobre un esquema: dump de toda la base) · menú de la celda (o clic derecho) |
+| `D` | los dumps: cómo van, cómo terminaron; `x` detiene, `r` repite, `⏎` muestra el archivo en Finder |
 | `h` | historial y consultas guardadas |
 | `b` | otra base del servidor (PostgreSQL) |
-| `c` | volver a las conexiones |
+| `c` · `{` `}` | cambiar de conexión o abrir otra · la anterior, la siguiente |
 | `:` `ctrl k` | cualquier acción por su nombre |
 | `p` | opciones: tema del sistema, oscuro, claro, sin colores |
 | `<` `>` | árbol más angosto, más ancho (o arrastra su borde) |
@@ -81,18 +95,29 @@ Todo está en `~/.tblr` (o en `TBLR_HOME`):
 
 Borrar una conexión (`d`) también borra sus contraseñas del Llavero. La base no se toca.
 
+## Seguridad
+
+- **Contraseñas** de la base y de SSH en el Llavero, nunca en un archivo ni en el historial: lo que menciona PASSWORD o IDENTIFIED no se guarda en él. Un ítem del Llavero creado con la herramienta `security` lo puede leer cualquier programa que corra con tu usuario; es el mismo nivel que tu `~/.ssh`.
+- **SSH** con tu `ssh`: un servidor nuevo muestra su huella antes de confiar, y uno cuya huella cambió no se acepta.
+- **TLS** en «auto» cifra cuando el servidor puede, pero no revisa quién es (como `sslmode=prefer` de libpq). Para una base en internet sin SSH, usa «requerido».
+- **Lo que viene de la base** (nombres, valores, mensajes) nunca llega a la terminal como comando: los caracteres de control se quitan antes de dibujar y de escribir el log.
+- **Valores en el SQL que arma tblr** (guardar celdas, filtrar por un valor, INSERT exportados): con una barra invertida van como `E'…'` en PostgreSQL y en hexadecimal en MySQL, así significan lo mismo con cualquier configuración del servidor.
+
 ## El código
 
-Rust con ratatui.
+Rust, con diseño guiado por el dominio (DDD) en cuatro crates. Las dependencias apuntan hacia adentro, y Cargo lo hace cumplir: una crate no puede usar lo que no declara, y una prueba revisa que nadie lo declare.
 
-- **PostgreSQL**: tokio-postgres con el protocolo simple, así cada valor llega como texto, igual que en psql.
-- **MySQL**: mysql_async.
-- **Demo**: SQLite en memoria.
-- **Túnel**: el `ssh` del sistema (`src/ssh.rs`), con tblr como su `SSH_ASKPASS` cuando hay una contraseña guardada.
-- **Conexiones por sesión**: dos, una para lo que ejecutas y otra para explorar, así una consulta larga no congela el árbol.
+| Crate | Qué tiene | Depende de |
+|---|---|---|
+| `crates/domain` | El modelo, sin E/S: conexiones, catálogo, resultados, el análisis de SQL (sentencias, peligro, sugerencias, formato), los cambios a celdas y sus UPDATE, la exportación y cómo escribe nombres y valores cada motor | nada de tblr |
+| `crates/application` | Los casos de uso y sus puertos (traits): administrar conexiones, y un espacio de trabajo por conexión abierta (catálogo, pestañas, SQL, cambios, historial, borradores) | domain |
+| `crates/infrastructure` | Los adaptadores que implementan los puertos: PostgreSQL (tokio-postgres, protocolo simple), MySQL (mysql_async), la demo en SQLite, el túnel con el `ssh` del sistema, el Llavero, los archivos de `~/.tblr` y el portapapeles | domain, application |
+| `crates/tui` | La terminal (ratatui): el estado de pantalla de cada conexión abierta, teclas, ratón y dibujo; `compose.rs` es la raíz que conecta los adaptadores con los casos de uso | todas |
+
+Cada conexión abierta tiene dos conexiones a la base: una para lo que ejecutas y otra para explorar, así una consulta larga no congela el árbol.
 
 ```sh
-cargo test                                   # todo, contra la demo
+cargo test --workspace                       # todo, contra la demo y con dobles en memoria
 TBLR_SNAPSHOT=1 cargo test snapshot -- --nocapture   # la interfaz como texto
 ```
 
@@ -102,8 +127,10 @@ Las pruebas contra servidores reales necesitan PostgreSQL, MySQL y un servidor S
 docker network create tblr-net
 docker run -d --name tblr-pg --network tblr-net -e POSTGRES_PASSWORD=secreto -e POSTGRES_DB=tienda -p 55432:5432 postgres:16-alpine
 docker run -d --name tblr-my --network tblr-net -e MYSQL_ROOT_PASSWORD=secreto -e MYSQL_DATABASE=tienda -p 53306:3306 mysql:8.0
-ssh-keygen -t ed25519 -N "" -f /tmp/tblr-key
-docker run -d --name tblr-ssh --network tblr-net -p 52222:2222 -e USER_NAME=tblr -e PUBLIC_KEY="$(cat /tmp/tblr-key.pub)" \
+ssh-keygen -t ed25519 -N "" -f ~/.tblr/dev/key   # fuera de /tmp, que el sistema limpia
+docker run -d --name tblr-ssh --network tblr-net -p 52222:2222 -e USER_NAME=tblr -e PUBLIC_KEY="$(cat ~/.tblr/dev/key.pub)" \
   linuxserver/openssh-server   # con AllowTcpForwarding yes y PerSourcePenalties no en /config/sshd/sshd_config
-TBLR_LIVE=1 TBLR_SSH_KEY=/tmp/tblr-key cargo test live -- --nocapture
+TBLR_LIVE=1 TBLR_SSH_KEY=~/.tblr/dev/key cargo test --workspace live -- --nocapture
 ```
+
+La prueba del dump completo (`live_database_dump_restores`) usa la base `empresa` de `dev/` (cómo cargarla está al principio de cada archivo). Hace el dump, lo restaura en una base nueva y compara tabla por tabla las filas, las vistas, las llaves y los índices.

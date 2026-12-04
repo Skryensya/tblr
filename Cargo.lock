@@ -2203,21 +2203,49 @@ dependencies = [
 
 [[package]]
 name = "tblr"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tblr-application",
+ "tblr-domain",
+ "tblr-infrastructure",
+ "tokio",
+ "unicode-width",
+]
+
+[[package]]
+name = "tblr-application"
+version = "0.2.0"
+dependencies = [
+ "tblr-domain",
+]
+
+[[package]]
+name = "tblr-domain"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "tblr-infrastructure"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "libc",
  "mysql_async",
  "native-tls",
  "postgres-native-tls",
- "ratatui",
  "rusqlite",
  "serde",
  "serde_json",
+ "tblr-application",
+ "tblr-domain",
  "tokio",
  "tokio-postgres",
  "toml",
- "unicode-width",
 ]
 
 [[package]]

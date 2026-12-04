@@ -1,0 +1,8 @@
+[package]
+name = "tblr-application"
+description = "tblr's use cases and the ports they need; knows no database driver, terminal or file."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tblr-domain = { path = "../domain" }

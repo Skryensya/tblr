@@ -1,0 +1,603 @@
+//! The app driven as a person would, against the demo shop: keys in, frames out. Every state is drawn at several
+//! sizes, from a wide window to a narrow split pane.
+//!
+//! TBLR_SNAPSHOT=1 cargo test snapshot -- --nocapture prints the frames as text, to look at the design without a
+//! database.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tblr_application::workspace::{QueryTab, TabKind, TableTab};
+use tblr_domain::catalog::TableRef;
+use tblr_domain::connection::{Engine, Profile};
+use tblr_infrastructure::files;
+
+use crate::app::{App, Focus, PickAct, Purpose, Screen, View};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct T {
+    app: App,
+    _rt: tokio::runtime::Runtime,
+}
+
+fn demo() -> T {
+    files::test_home();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut app = crate::compose::app(rt.handle().clone(), true, None);
+    app.w = 120;
+    app.h = 36;
+    wait(&mut app, |a| a.screen == Screen::Work && a.ws().is_some_and(|o| o.ws.catalog.schemas.first().is_some_and(|s| s.tables.is_some())));
+    T { app, _rt: rt }
+}
+
+fn wait(app: &mut App, done: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !done(app) {
+        app.poll();
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(15), "timed out waiting");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn key(app: &mut App, code: KeyCode) {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn ctrl(app: &mut App, c: char) {
+    app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+}
+
+fn typ(app: &mut App, s: &str) {
+    for c in s.chars() {
+        key(app, KeyCode::Char(c));
+    }
+}
+
+fn frame(app: &mut App, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| crate::ui::draw(f, app)).unwrap();
+    let buf = t.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..h {
+        for x in 0..w {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn table(app: &App) -> Option<&TableTab> {
+    match app.current_kind() {
+        Some(TabKind::Table(t)) => Some(t),
+        _ => None,
+    }
+}
+
+fn query(app: &App) -> Option<&QueryTab> {
+    match app.current_kind() {
+        Some(TabKind::Query(q)) => Some(q),
+        _ => None,
+    }
+}
+
+fn running(app: &App) -> bool {
+    query(app).is_some_and(|q| q.running.is_some())
+}
+
+fn open(t: &mut T, name: &str) {
+    t.app.open_table(&TableRef::new("main", name), None);
+    wait(&mut t.app, |a| table(a).is_some_and(|tt| !tt.loading && tt.meta.is_some()));
+}
+
+fn set_view(a: &mut App, v: View) {
+    if let Some(tv) = a.tab_view() {
+        tv.view = v;
+    }
+}
+
+fn editor_text(a: &mut App) -> String {
+    a.editor().map(|e| e.text()).unwrap_or_default()
+}
+
+#[test]
+fn every_state_draws_at_every_size() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    open(&mut t, "clientes");
+    let sizes = [(160, 48), (120, 36), (90, 26), (80, 24), (60, 20), (40, 14)];
+    let mut states: Vec<(&str, Box<dyn Fn(&mut App)>)> = vec![
+        ("datos", Box::new(|_| {})),
+        ("estructura", Box::new(|a| set_view(a, View::Structure))),
+        ("índices", Box::new(|a| set_view(a, View::Indexes))),
+        ("ddl", Box::new(|a| set_view(a, View::Ddl))),
+        ("ayuda", Box::new(|a| a.help = Some(0))),
+        ("paleta", Box::new(|a| a.palette())),
+        ("menú de celda", Box::new(|a| a.grid_menu(10, 10))),
+        ("árbol", Box::new(|a| a.set_focus(Focus::Tree))),
+        (
+            "buscar en el árbol",
+            Box::new(|a| {
+                let o = a.ws_mut().unwrap();
+                o.focus = Focus::Tree;
+                o.tree.filtering = true;
+                o.tree.filter.set("ped");
+            }),
+        ),
+        ("ver celda", Box::new(|a| a.view_cell())),
+        ("editar celda", Box::new(|a| a.edit_cell())),
+        ("opciones", Box::new(|a| a.options())),
+    ];
+    for (name, setup) in states.drain(..) {
+        for (w, h) in sizes {
+            setup(&mut t.app);
+            let f = frame(&mut t.app, w, h);
+            assert_eq!(f.lines().count(), h as usize, "{name} {w}x{h}");
+            t.app.help = None;
+            t.app.picker = None;
+            t.app.menu = None;
+            t.app.viewer = None;
+            t.app.prompt = None;
+            let o = t.app.ws_mut().unwrap();
+            o.tree.filtering = false;
+            o.tree.filter.set("");
+            o.focus = Focus::Content;
+            set_view(&mut t.app, View::Data);
+        }
+    }
+    // a query with a result, an error, and the connections screen with its form
+    t.app.new_query("select * from pedidos");
+    ctrl(&mut t.app, 'e');
+    wait(&mut t.app, |a| query(a).is_some_and(|q| q.result.is_some()));
+    for (w, h) in sizes {
+        frame(&mut t.app, w, h);
+    }
+    t.app.manage_connections();
+    t.app.profiles = vec![Profile {
+        id: "p1".into(),
+        name: "Producción".into(),
+        engine: Engine::Mysql,
+        host: "db".into(),
+        port: 3306,
+        user: "app".into(),
+        read_only: true,
+        ..Default::default()
+    }];
+    for (w, h) in sizes {
+        frame(&mut t.app, w, h);
+        t.app.new_connection(None);
+        frame(&mut t.app, w, h);
+        let ssh = t.app.form.as_ref().unwrap().fields.iter().position(|f| f.key == crate::conn::F::UseSsh).unwrap();
+        t.app.form.as_mut().unwrap().change(ssh, 1);
+        frame(&mut t.app, w, h);
+        t.app.form = None;
+    }
+}
+
+#[test]
+fn browse_edit_and_save_a_cell() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    let f = frame(&mut t.app, 120, 36);
+    assert!(f.contains("clientes") && f.contains("pedidos_grandes"), "the tree shows the tables:\n{f}");
+    // the tree's search finds a table without accents or capitals, ⏎ opens it
+    key(&mut t.app, KeyCode::Char('/'));
+    typ(&mut t.app, "CLIEN");
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, |a| table(a).is_some_and(|tt| tt.table.name == "clientes" && !tt.loading && tt.count.is_some()));
+    let f = frame(&mut t.app, 120, 36);
+    assert!(f.contains("240 filas"), "{f}");
+    assert!(f.contains("NULL"), "NULLs show as NULL:\n{f}");
+    // edit the name of the first customer
+    key(&mut t.app, KeyCode::Right);
+    key(&mut t.app, KeyCode::Char('e'));
+    assert!(t.app.prompt.is_some());
+    ctrl(&mut t.app, 'u');
+    typ(&mut t.app, "Ana Editada");
+    key(&mut t.app, KeyCode::Enter);
+    let f = frame(&mut t.app, 120, 36);
+    assert!(f.contains("1 cambio sin guardar"), "{f}");
+    key(&mut t.app, KeyCode::Char('w'));
+    let m = t.app.modal.as_ref().expect("saving asks first");
+    assert_eq!(m.code, vec!["UPDATE \"clientes\" SET \"nombre\" = 'Ana Editada' WHERE \"id\" = '1';"]);
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, |a| table(a).is_some_and(|tt| tt.changes.is_empty() && !tt.loading));
+    assert_eq!(table(&t.app).unwrap().value(0, 1), Some("Ana Editada"));
+    // filter, then sort by the column
+    key(&mut t.app, KeyCode::Char('f'));
+    typ(&mut t.app, "ciudad = 'Lima'");
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, |a| table(a).is_some_and(|tt| !tt.loading && tt.count.is_some()));
+    let tt = table(&t.app).unwrap();
+    let ciudad = tt.data.columns.iter().position(|c| c == "ciudad").unwrap();
+    assert!(tt.data.rows.iter().all(|r| r[ciudad].as_deref() == Some("Lima")));
+    assert_eq!(tt.count, Some(tt.data.rows.len() as i64));
+    // a view can't be edited: it says why
+    open(&mut t, "pedidos_grandes");
+    key(&mut t.app, KeyCode::Char('e'));
+    assert!(t.app.prompt.is_none());
+    assert!(t.app.note.as_ref().unwrap().text.contains("vista"));
+    // a table without a primary key: it says why
+    open(&mut t, "registro");
+    key(&mut t.app, KeyCode::Char('e'));
+    assert!(t.app.note.as_ref().unwrap().text.contains("no tiene llave primaria"));
+}
+
+#[test]
+fn queries_suggestions_and_dangerous_statements() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    t.app.ws_mut().unwrap().ws.request_columns("main");
+    wait(&mut t.app, |a| a.ws().unwrap().ws.catalog.columns.get("main").is_some_and(|c| !c.is_empty()));
+    key(&mut t.app, KeyCode::Char('n'));
+    assert_eq!(t.app.focus(), Focus::Editor);
+    typ(&mut t.app, "select * from cli");
+    let pop = t.app.tab_view().unwrap().popup.clone().expect("suggestions while typing");
+    assert_eq!(pop.items[0].text, "clientes");
+    key(&mut t.app, KeyCode::Tab);
+    typ(&mut t.app, " c where c.ciu");
+    key(&mut t.app, KeyCode::Tab);
+    typ(&mut t.app, " = 'Lima';");
+    assert_eq!(editor_text(&mut t.app), "select * from clientes c where c.ciudad = 'Lima';");
+    ctrl(&mut t.app, 'e');
+    wait(&mut t.app, |a| !running(a) && query(a).is_some_and(|q| q.result.is_some()));
+    let q = query(&t.app).unwrap();
+    assert!(q.result.as_ref().unwrap().data.as_ref().is_some_and(|d| !d.rows.is_empty()), "{}", crate::ui::summary(q));
+    let f = frame(&mut t.app, 120, 36);
+    assert!(f.contains("filas"), "{f}");
+    // an error says where
+    key(&mut t.app, KeyCode::Enter);
+    typ(&mut t.app, "selec 1;");
+    ctrl(&mut t.app, 'e');
+    wait(&mut t.app, |a| !running(a) && query(a).is_some_and(|q| q.error.is_some()));
+    // a DELETE without WHERE asks, with Cancelar chosen
+    key(&mut t.app, KeyCode::Enter);
+    typ(&mut t.app, "delete from pedidos");
+    ctrl(&mut t.app, 'e');
+    let m = t.app.modal.as_ref().expect("asks before deleting everything");
+    assert!(m.danger && m.sel == 0);
+    assert!(m.body[0].contains("borra todas las filas de «pedidos»"), "{:?}", m.body);
+    key(&mut t.app, KeyCode::Enter); // Cancelar
+    assert!(!running(&t.app));
+    // the palette finds actions by name
+    key(&mut t.app, KeyCode::Esc);
+    key(&mut t.app, KeyCode::Char(':'));
+    typ(&mut t.app, "exportar");
+    let p = t.app.picker.as_ref().unwrap();
+    assert_eq!(p.chosen().unwrap().label, "Exportar o guardar las filas (CSV, JSON, INSERT, Markdown)");
+}
+
+#[test]
+fn transactions_you_open_are_tracked() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    t.app.new_query("begin;\nupdate productos set stock = stock + 1 where id = 1;");
+    t.app.run_cmd(crate::cmds::Cmd::RunAll);
+    wait(&mut t.app, |a| !running(a) && query(a).is_some_and(|q| q.result.is_some()));
+    assert!(t.app.ws().unwrap().ws.tx_open, "{:?}", query(&t.app).map(|q| q.error.clone()));
+    let f = frame(&mut t.app, 140, 30);
+    assert!(f.contains("transacción abierta"), "{f}");
+    key(&mut t.app, KeyCode::Esc);
+    key(&mut t.app, KeyCode::Char('q'));
+    assert!(t.app.modal.is_some() && !t.app.quit, "quitting with an open transaction asks");
+    t.app.modal = None;
+    t.app.run_cmd(crate::cmds::Cmd::Rollback);
+    wait(&mut t.app, |a| !a.ws().unwrap().ws.tx_open);
+}
+
+#[test]
+fn export_never_overwrites() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    open(&mut t, "productos");
+    let dir = files::home().join("export");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("productos.csv");
+    let _ = std::fs::remove_file(&path);
+    t.app.export_to(tblr_domain::export::Format::Csv, Some(path.to_string_lossy().to_string()));
+    wait(&mut t.app, |_| path.exists());
+    let csv = std::fs::read_to_string(&path).unwrap();
+    assert!(csv.starts_with("id,nombre,precio,stock,datos\n"), "{csv}");
+    assert_eq!(csv.lines().count(), 9);
+    t.app.export_to(tblr_domain::export::Format::Csv, Some(path.to_string_lossy().to_string()));
+    wait(&mut t.app, |a| a.note.as_ref().is_some_and(|n| n.err));
+    assert!(t.app.note.as_ref().unwrap().text.contains("ya existe"));
+}
+
+/// Saving rows to a file runs in the background: the top bar says how it goes and how it ended, D lists them, a
+/// file that exists is never touched, and leaving while one runs asks first and leaves nothing half-written.
+#[test]
+fn dumps_run_in_the_background_and_say_how_they_went() {
+    use tblr_application::dumps::State;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    open(&mut t, "clientes");
+    let dir = files::home().join("dumps-ui");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clientes.csv");
+
+    key(&mut t.app, KeyCode::Char('x'));
+    let m = t.app.menu.as_ref().expect("x opens the export menu");
+    let i = m.items.iter().position(|it| it.label == "Guardar como CSV…").expect("a CSV to a file");
+    assert!(m.items.iter().any(|it| it.label.starts_with("Dump de toda la base")), "and the whole database");
+    t.app.run_menu(i);
+    let p = t.app.prompt.as_mut().expect("asks where");
+    assert!(p.input.value().ends_with("clientes.csv"), "{}", p.input.value());
+    p.input = crate::text::Input::new(&path.to_string_lossy());
+    key(&mut t.app, KeyCode::Enter);
+    assert!(t.app.prompt.is_none());
+    assert_eq!(t.app.dumps.jobs.len(), 1);
+    let f = frame(&mut t.app, 140, 30);
+    assert!(f.contains("dump"), "the top bar says one is running:\n{f}");
+    wait(&mut t.app, |a| !a.dumps.jobs[0].running());
+    assert!(matches!(t.app.dumps.jobs[0].state, State::Done { .. }), "{:?}", t.app.dumps.jobs[0].state);
+    assert!(path.exists());
+    let f = frame(&mut t.app, 140, 30);
+    assert!(f.contains("✓ dump listo"), "until it's looked at:\n{f}");
+    assert!(t.app.note.as_ref().is_some_and(|n| n.text.contains("Dump listo")), "{:?}", t.app.note.as_ref().map(|n| &n.text));
+
+    key(&mut t.app, KeyCode::Esc);
+    key(&mut t.app, KeyCode::Char('D'));
+    let f = frame(&mut t.app, 140, 30);
+    assert!(f.contains("clientes · CSV") && f.contains("Listo ·"), "{f}");
+    key(&mut t.app, KeyCode::Esc);
+    assert!(t.app.dumps_panel.is_none());
+    let f = frame(&mut t.app, 140, 30);
+    assert!(!f.contains("dump listo"), "seen: the mark goes");
+
+    // the same file again: the field stays open and says why
+    t.app.ask_dump_file(tblr_domain::export::Format::Csv, None);
+    let p = t.app.prompt.as_mut().unwrap();
+    p.input = crate::text::Input::new(&path.to_string_lossy());
+    key(&mut t.app, KeyCode::Enter);
+    assert!(t.app.prompt.as_ref().and_then(|p| p.err.as_deref()).is_some_and(|e| e.contains("ya existe")));
+    key(&mut t.app, KeyCode::Esc);
+
+    // the whole database, as SQL
+    let sql = dir.join("tienda.sql");
+    t.app.run_cmd(crate::cmds::Cmd::DumpDatabase);
+    let p = t.app.prompt.as_mut().expect("asks where");
+    assert!(p.hint.contains("Sin funciones"), "says what goes in: {}", p.hint);
+    p.input = crate::text::Input::new(&sql.to_string_lossy());
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, |a| !a.dumps.jobs[0].running());
+    let text = std::fs::read_to_string(&sql).unwrap();
+    assert!(text.contains("CREATE TABLE") && text.contains("INSERT INTO"), "{}", &text[..text.len().min(500)]);
+
+    // leaving while one runs asks, Cancelar first; leaving anyway leaves no .part
+    let more = dir.join("otra.sql");
+    t.app.run_cmd(crate::cmds::Cmd::DumpDatabase);
+    t.app.prompt.as_mut().unwrap().input = crate::text::Input::new(&more.to_string_lossy());
+    key(&mut t.app, KeyCode::Enter);
+    key(&mut t.app, KeyCode::Char('q'));
+    let m = t.app.modal.as_ref().expect("asks before cutting it");
+    assert!(m.danger && m.sel == 0 && m.title.contains("dump en marcha"), "{}", m.title);
+    key(&mut t.app, KeyCode::Enter);
+    assert!(!t.app.quit);
+    key(&mut t.app, KeyCode::Char('q'));
+    t.app.press_modal(1);
+    assert!(t.app.quit);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!dir.join("otra.sql.part").exists());
+}
+
+#[test]
+fn snapshot() {
+    if std::env::var_os("TBLR_SNAPSHOT").is_none() {
+        return;
+    }
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    let show = |name: &str, app: &mut App, w: u16, h: u16| println!("\n== {name} ({w}x{h})\n{}", frame(app, w, h));
+    show("recién conectado", &mut t.app, 120, 32);
+    open(&mut t, "clientes");
+    show("datos", &mut t.app, 120, 32);
+    set_view(&mut t.app, View::Structure);
+    show("estructura", &mut t.app, 120, 32);
+    set_view(&mut t.app, View::Indexes);
+    show("índices", &mut t.app, 120, 32);
+    set_view(&mut t.app, View::Data);
+    t.app.new_query("select c.nombre, count(*) as pedidos, sum(p.total) as total\nfrom clientes c join pedidos p on p.cliente_id = c.id\ngroup by c.nombre\norder by total desc;");
+    ctrl(&mut t.app, 'e');
+    wait(&mut t.app, |a| query(a).is_some_and(|q| q.result.is_some()));
+    show("consulta", &mut t.app, 120, 32);
+    show("estrecho", &mut t.app, 70, 24);
+    t.app.help = Some(0);
+    show("ayuda", &mut t.app, 120, 40);
+    t.app.help = None;
+    t.app.manage_connections();
+    t.app.new_connection(Some("postgres://app@db.example.com:5432/tienda"));
+    show("nueva conexión", &mut t.app, 120, 32);
+}
+
+/// Against the company database of dev/ (TBLR_LIVE=1): every table of every schema, in each of its views, and the
+/// flows that only a real server shows.
+#[test]
+fn live_company_database() {
+    if std::env::var_os("TBLR_LIVE").is_none() {
+        return;
+    }
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    files::test_home();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut app = crate::compose::app(rt.handle().clone(), false, None);
+    app.w = 130;
+    app.h = 36;
+    let p = Profile {
+        id: "empresa".into(),
+        name: "Empresa".into(),
+        engine: Engine::Postgres,
+        host: "127.0.0.1".into(),
+        port: 55432,
+        user: "postgres".into(),
+        database: "empresa".into(),
+        ..Default::default()
+    };
+    app.conns.save(&p, &tblr_application::connections::Passwords { database: Some("secreto".into()), ssh: None }).unwrap();
+    app.connect(p.clone(), Purpose::Open);
+    wait(&mut app, |a| a.screen == Screen::Work && a.ws().is_some_and(|o| o.ws.catalog.loaded));
+    assert_eq!(app.ws().unwrap().ws.catalog.schemas.len(), 6);
+
+    // the search finds a table in a closed schema
+    key(&mut app, KeyCode::Char('/'));
+    typ(&mut app, "movim");
+    wait(&mut app, |a| a.ws().unwrap().ws.catalog.loading.is_empty());
+    let f = frame(&mut app, 130, 36);
+    assert!(f.contains("movimientos"), "{f}");
+    key(&mut app, KeyCode::Esc);
+
+    // every table, every view
+    let all: Vec<TableRef> =
+        app.ws().unwrap().ws.catalog.schemas.iter().flat_map(|s| s.tables.iter().flatten().map(move |t| TableRef::new(&s.name, &t.name))).collect();
+    assert!(all.len() >= 28, "{} tables", all.len());
+    let mut problems = Vec::new();
+    for t in &all {
+        app.open_table(t, None);
+        wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading && (tt.meta.is_some() || tt.error.is_some())));
+        if let Some(e) = &table(&app).unwrap().error {
+            problems.push(format!("{}.{}: {e}", t.schema, t.name));
+        }
+        for v in View::ALL {
+            set_view(&mut app, v);
+            assert_eq!(frame(&mut app, 130, 36).lines().count(), 36);
+        }
+        set_view(&mut app, View::Data);
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    // JSON laid out in the viewer
+    app.open_table(&TableRef::new("inventario", "productos"), None);
+    wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading && !tt.data.rows.is_empty()));
+    let col = table(&app).unwrap().data.columns.iter().position(|c| c == "atributos").unwrap();
+    app.ws_mut().unwrap().grid().unwrap().0.col = col;
+    app.view_cell();
+    let v = app.viewer.as_ref().unwrap();
+    assert!(v.json && v.lines.iter().any(|l| l.starts_with("  \"")), "{:?}", v.lines);
+    app.viewer = None;
+
+    // the odd names save
+    app.open_table(&TableRef::new("public", "Clientes VIP"), None);
+    wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading && !tt.data.rows.is_empty()));
+    let id = app.current_id().unwrap();
+    let value = format!("editado-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+    app.set_cell(id, 0, 1, Some(value.clone()));
+    let sql = app.ws().unwrap().ws.pending_sql(id);
+    assert!(sql[0].starts_with(&format!("UPDATE \"public\".\"Clientes VIP\" SET \"user\" = '{value}' WHERE \"Cliente\" = ")), "{sql:?}");
+    app.save_edits();
+    app.press_modal(1);
+    wait(&mut app, |a| table(a).is_some_and(|tt| tt.changes.is_empty() && !tt.loading));
+    assert!(!app.note.as_ref().unwrap().err, "{}", app.note.as_ref().unwrap().text);
+
+    // a generated column isn't offered for editing; a change the server refuses keeps the edit marked
+    app.open_table(&TableRef::new("ventas", "facturas"), None);
+    wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading && !tt.data.rows.is_empty()));
+    let cols = table(&app).unwrap().data.columns.clone();
+    app.ws_mut().unwrap().grid().unwrap().0.col = cols.iter().position(|c| c == "iva").unwrap();
+    app.edit_cell();
+    assert!(app.prompt.is_none() && app.note.as_ref().unwrap().text.contains("columna calculada"));
+    let id = app.current_id().unwrap();
+    app.set_cell(id, 0, cols.iter().position(|c| c == "neto").unwrap(), Some("no es un número".into()));
+    app.save_edits();
+    app.press_modal(1);
+    wait(&mut app, |a| a.note.as_ref().is_some_and(|n| n.err));
+    assert_eq!(table(&app).unwrap().changes.len(), 1);
+
+    // a filter with a mistake says so, and F takes it away
+    app.open_table(&TableRef::new("ventas", "pedidos"), None);
+    wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading && tt.meta.is_some()));
+    let id = app.current_id().unwrap();
+    app.set_filter(id, "estado = 'nada'");
+    wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading && tt.error.is_some()));
+    app.run_cmd(crate::cmds::Cmd::ClearFilter);
+    wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading && tt.error.is_none() && !tt.data.rows.is_empty()));
+
+    // another database of the server replaces this connection, and keeps it on screen
+    app.switch_database("tienda".into());
+    wait(&mut app, |a| a.ws().is_some_and(|o| o.ws.session.info.database == "tienda" && o.ws.catalog.loaded));
+    assert_eq!(app.open.len(), 1);
+
+    // the read-only user, open beside it: rrhh can't be opened, tickets can be changed, the rest only read
+    let mut lector = p.clone();
+    lector.id = "lector".into();
+    lector.name = "Lector".into();
+    lector.user = "lector_empresa".into();
+    app.connect_with(lector, tblr_application::connections::Passwords { database: Some("lector".into()), ssh: None }, Purpose::Open);
+    wait(&mut app, |a| a.open.len() == 2 && a.ws().is_some_and(|o| o.ws.catalog.loaded));
+    assert_eq!(app.current, 1, "what just opened shows");
+    app.ws_mut().unwrap().ws.load_all_tables();
+    wait(&mut app, |a| a.ws().unwrap().ws.catalog.loading.is_empty());
+    let writable: Vec<String> = app
+        .ws()
+        .unwrap()
+        .ws
+        .catalog
+        .schemas
+        .iter()
+        .flat_map(|s| s.tables.iter().flatten().filter(|t| t.writable).map(move |t| format!("{}.{}", s.name, t.name)))
+        .collect();
+    assert_eq!(writable, vec!["soporte.tickets"]);
+    app.open_table(&TableRef::new("rrhh", "empleados"), None);
+    wait(&mut app, |a| table(a).is_some_and(|tt| !tt.loading));
+    assert!(table(&app).unwrap().error.as_deref().is_some_and(|e| e.contains("permiso")));
+}
+
+/// Several connections at once: each keeps its own tree and tabs, the answers go to the right one, c switches, the
+/// top bar shows them all in their colors, and closing one leaves the others.
+#[test]
+fn several_connections_at_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    open(&mut t, "clientes");
+    let mut other = Profile::demo();
+    other.id = "demo-2".into();
+    other.name = "Otra demo".into();
+    other.tint = tblr_domain::connection::Tint::Red;
+    t.app.profiles.push(other.clone());
+    t.app.open_connection(other.clone());
+    wait(&mut t.app, |a| a.open.len() == 2 && a.ws().is_some_and(|o| o.ws.catalog.loaded));
+    assert_eq!(t.app.current, 1);
+    assert!(!t.app.ws().unwrap().ws.tabs.iter().any(|t| t.title() == "clientes"), "a fresh connection has its own tabs");
+    let f = frame(&mut t.app, 140, 30);
+    assert!(f.contains(" Demo ") && f.contains(" Otra demo "), "both in the top bar:\n{f}");
+
+    // the first one still loads what it was asked, while the second shows
+    let first = t.app.open[0].ws.open_table(&TableRef::new("main", "pedidos"), None);
+    wait(&mut t.app, |a| a.open[0].ws.table(first).is_some_and(|tt| !tt.loading && !tt.data.rows.is_empty()));
+    assert!(!t.app.ws().unwrap().ws.tabs.iter().any(|t| t.title() == "pedidos"));
+
+    // c lists the open ones first, ready to go to the other
+    key(&mut t.app, KeyCode::Char('c'));
+    let p = t.app.picker.as_ref().unwrap();
+    assert!(matches!(p.chosen().unwrap().act, PickAct::Switch(0)));
+    key(&mut t.app, KeyCode::Enter);
+    assert_eq!(t.app.current, 0);
+    let titles: Vec<String> = t.app.ws().unwrap().ws.tabs.iter().map(|t| t.title()).collect();
+    assert!(titles.contains(&"clientes".to_string()) && titles.contains(&"pedidos".to_string()), "its own tabs: {titles:?}");
+    assert!(t.app.note.as_ref().unwrap().text.contains("Ahora en «Demo»"));
+    key(&mut t.app, KeyCode::Char('}'));
+    assert_eq!(t.app.current, 1);
+
+    // an open transaction in the other one is asked about before quitting
+    t.app.open[0].ws.tx_open = true;
+    t.app.run_cmd(crate::cmds::Cmd::Quit);
+    assert!(t.app.modal.as_ref().is_some_and(|m| m.body[0].contains("Demo")) && !t.app.quit);
+    t.app.modal = None;
+    t.app.open[0].ws.tx_open = false;
+
+    // ctrl+r remembers both, and which one showed
+    let r = t.app.resume_state();
+    assert_eq!(r.open.iter().map(|c| c.conn.as_str()).collect::<Vec<_>>(), ["demo", "demo-2"]);
+    assert_eq!(r.current, "demo-2");
+
+    // closing one leaves the other on screen
+    t.app.run_cmd(crate::cmds::Cmd::CloseConn);
+    assert_eq!(t.app.open.len(), 1);
+    assert_eq!(t.app.ws().unwrap().ws.profile().id, "demo");
+    assert_eq!(t.app.screen, Screen::Work);
+}
