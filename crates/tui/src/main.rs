@@ -6,6 +6,7 @@ mod app;
 mod cmds;
 mod compose;
 mod conn;
+mod diagram;
 mod dumps;
 mod editor;
 mod grid;

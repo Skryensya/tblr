@@ -4,13 +4,25 @@ Tus bases MySQL y PostgreSQL en la terminal, directo o por SSH: explorar esquema
 
 Hecho con las decisiones de [`../tui-ux`](../tui-ux): se ve como gowa, rymus y gocal, se maneja con el teclado y también funciona con el ratón.
 
+## Cómo se ve
+
+![tblr: una tabla de la base de ejemplo, su estructura y una consulta](docs/tour.gif)
+
+Grabado con datos inventados; ver [tapes](tapes/README.md).
+
 ## Qué hace
 
-- **Varias conexiones abiertas a la vez**: cada una con su árbol, sus pestañas y su posición. `c` cambia entre ellas o abre otra (las abiertas van primero); arriba se ven todas en su color, la que está en pantalla rellena. `{` `}` pasan a la anterior o la siguiente.
+- **Varias conexiones abiertas a la vez**: cada una con su árbol, sus pestañas y su posición. `c` cambia entre ellas o abre otra (las abiertas van primero); arriba se ven todas en su color, la que está en pantalla rellena. `{` `}` pasan a la anterior o la siguiente. `ctrl o` reconecta la que está en pantalla sin perder sus pestañas (útil si el servidor la cortó), y `ctrl d` la cierra.
 - **Conexiones** guardadas con nombre, motor, servidor, usuario y base, con un color opcional (en rojo, producción se reconoce en toda la pantalla). Si pegas una dirección `postgres://…` o `mysql://…`, se rellena el formulario entero.
 - **Por SSH**, con el `ssh` de tu sistema: funcionan tus alias de `~/.ssh/config`, `ProxyJump`, `IdentityFile`, el agente y `known_hosts`. Un servidor nuevo muestra su huella antes de conectar. Si el servidor pide contraseña, también se puede guardar.
 - **Permisos**: al conectar, tblr dice si tu usuario puede cambiar datos, y en el árbol marca las tablas que solo puede leer. **Solo lectura** por conexión: la base rechaza los cambios (`SET SESSION … READ ONLY`) y tblr no ejecuta lo que la volvería de escritura. Protege de errores; para una garantía total, conéctate con un usuario que solo tenga permiso de lectura.
 - **Explorar**: esquemas y tablas, cada una con **Datos**, **Estructura** (tipos, nulos, valores por defecto, llaves), **Índices** y llaves foráneas, y su **DDL**. Las filas se cargan de a 300 al llegar al final; NULL se distingue del texto vacío.
+- **Diagrama** (`d`): un lienzo con las tablas de un esquema como cajas y sus llaves foráneas como líneas.
+  - Lo que no apunta a nadie queda a la izquierda, y cada tabla a la derecha de las que referencia. Cada línea sale de la columna que tiene la llave (`N`: muchas filas) y llega a la llave que referencia (`◀`), esquivando las demás cajas.
+  - **Es un lienzo**: arrastra el fondo para mover la vista, o arrastra una caja para ponerla donde quieras (sus líneas se vuelven a trazar al soltarla, y la caja se queda ahí aunque cambies el detalle). `a` las ordena otra vez. La rueda, `HJKL` y `PgUp`/`PgDn` también mueven la vista.
+  - Las relaciones se leen: al elegir una tabla (flechas o un clic), sus líneas se resaltan con las columnas que unen (`cliente_id → id`) y abajo se lee a qué apunta (`→`) y quién la referencia (`←`). `e` pone las columnas en todas las líneas.
+  - `⏎` (o doble clic) abre la tabla y `s` su estructura. `v` cambia el detalle: columnas con su tipo, solo las llaves, o solo los nombres. Las tablas muy anchas muestran sus llaves primero y dicen cuántas columnas esconden.
+  - Las tablas sin relaciones quedan abajo y las vistas se marcan. Una tabla que se apunta a sí misma o un ciclo también tienen su línea. Vale en PostgreSQL, MySQL y la demo; las llaves de varias columnas son una sola línea.
 - **Filtrar** (`f`, un WHERE), **ordenar** por una columna (`o` o un clic en su encabezado) y **contar** las filas.
 - **Editar celdas** (`e`) en tablas con llave primaria. Los cambios quedan marcados hasta guardarlos (`w`), y se guardan juntos en una transacción. Antes de guardar se muestran los UPDATE. Sin permiso, se pueden copiar en vez de ejecutar.
 - **Editor de SQL**:
@@ -23,6 +35,7 @@ Hecho con las decisiones de [`../tui-ux`](../tui-ux): se ve como gowa, rymus y g
 - **Historial** de lo que ejecutaste por conexión, y **consultas guardadas** con nombre (`h`).
 - **Exportar** (`x`) a CSV, JSON, INSERT o Markdown, al portapapeles. En el CSV, lo que se ejecutaría como fórmula queda como texto.
 - **Dumps en segundo plano**: guardar en un archivo todas las filas de una tabla (con su filtro y su orden), el resultado de una consulta o toda la base. Mientras corren puedes seguir trabajando, o cambiar y cerrar conexiones; arriba se ve cómo van (`⠋ dump 45 %`) y cómo terminaron (`✓ dump listo`, `✗ un dump falló`), y `D` los lista: barra, filas, MB, cuánto falta y en qué tabla va, o por qué falló.
+  Los dumps se guardan **comprimidos en zip por defecto** (`clientes.csv.zip`, con `clientes.csv` adentro, en streaming: la memoria no crece): si le quitas el `.zip` al nombre queda el archivo tal cual. Para **cargar** uno, la paleta (`:`) tiene «Abrir un script o dump (.sql o .zip)»: lo lee (de un `.zip` toma el único `.sql` que tenga) y lo deja en una consulta nueva, que `F6` ejecuta con la confirmación de siempre si algo borra o cambia todo. Tope de 64 MB; para dumps más grandes, `psql` o `mysql`.
   - **Una tabla**: trae todas sus filas aunque en pantalla haya 300, en tandas de 1000; la memoria no crece con el tamaño.
   - **Una consulta**: si su resultado está entero, guarda eso. Si se cortó en 10.000 filas y solo lee, la vuelve a ejecutar aparte para traerlas todas. Si cambia datos, no la repite y guarda solo lo que llegó.
   - **Toda la base** (`x` sobre un esquema, o `m`): un SQL que la reconstruye en una base vacía, con `psql` o `mysql`. Incluye:
@@ -68,6 +81,7 @@ Con SSH, el **Host** de la base es el que ve el servidor SSH: casi siempre `loca
 | `tab` en el editor | sugerir (y completar) |
 | `ctrl l` · `ctrl x` | formatear · EXPLAIN |
 | `v` | Datos, Estructura, Índices, DDL |
+| `d` | diagrama del esquema (en él: arrastrar mueve la vista o una caja, `v` el detalle, `e` etiquetas, `a` ordenar, `⏎` abre la tabla) |
 | `⏎` · `y` · `Y` | ver la celda entera · copiar la celda · copiar la fila |
 | `e` · `w` · `u` | editar la celda · guardar los cambios · deshacer un cambio |
 | `f` · `F` · `o` | filtrar · quitar el filtro · ordenar por la columna |
@@ -76,6 +90,7 @@ Con SSH, el **Host** de la base es el que ve el servidor SSH: casi siempre `loca
 | `h` | historial y consultas guardadas |
 | `b` | otra base del servidor (PostgreSQL) |
 | `c` · `{` `}` | cambiar de conexión o abrir otra · la anterior, la siguiente |
+| `ctrl o` · `ctrl d` | reconectar esta conexión (mismas pestañas) · cerrarla |
 | `:` `ctrl k` | cualquier acción por su nombre |
 | `p` | opciones: tema del sistema, oscuro, claro, sin colores |
 | `<` `>` | árbol más angosto, más ancho (o arrastra su borde) |
@@ -109,7 +124,7 @@ Rust, con diseño guiado por el dominio (DDD) en cuatro crates. Las dependencias
 
 | Crate | Qué tiene | Depende de |
 |---|---|---|
-| `crates/domain` | El modelo, sin E/S: conexiones, catálogo, resultados, el análisis de SQL (sentencias, peligro, sugerencias, formato), los cambios a celdas y sus UPDATE, la exportación y cómo escribe nombres y valores cada motor | nada de tblr |
+| `crates/domain` | El modelo, sin E/S: conexiones, catálogo, el diagrama de un esquema (qué caja va dónde y por dónde pasa cada línea), resultados, el análisis de SQL (sentencias, peligro, sugerencias, formato), los cambios a celdas y sus UPDATE, la exportación y cómo escribe nombres y valores cada motor | nada de tblr |
 | `crates/application` | Los casos de uso y sus puertos (traits): administrar conexiones, y un espacio de trabajo por conexión abierta (catálogo, pestañas, SQL, cambios, historial, borradores) | domain |
 | `crates/infrastructure` | Los adaptadores que implementan los puertos: PostgreSQL (tokio-postgres, protocolo simple), MySQL (mysql_async), la demo en SQLite, el túnel con el `ssh` del sistema, el Llavero, los archivos de `~/.tblr` y el portapapeles | domain, application |
 | `crates/tui` | La terminal (ratatui): el estado de pantalla de cada conexión abierta, teclas, ratón y dibujo; `compose.rs` es la raíz que conecta los adaptadores con los casos de uso | todas |

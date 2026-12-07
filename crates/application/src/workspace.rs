@@ -13,6 +13,7 @@ use tblr_domain::catalog::{TableItem, TableMeta, TableRef};
 use tblr_domain::changes::ChangeSet;
 use tblr_domain::connection::{Engine, Profile};
 use tblr_domain::dialect::{count_rows, select_rows};
+use tblr_domain::diagram::Diagram;
 use tblr_domain::error::{DbErr, ErrKind};
 use tblr_domain::dump::{Source, Spec};
 use tblr_domain::export::{self, Format};
@@ -140,6 +141,16 @@ pub struct QueryTab {
 pub enum TabKind {
     Table(TableTab),
     Query(QueryTab),
+    /// A schema's tables and how they relate.
+    Diagram(DiagramTab),
+}
+
+#[derive(Debug, Default)]
+pub struct DiagramTab {
+    pub schema: String,
+    /// None while it comes.
+    pub diagram: Option<Diagram>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -153,6 +164,7 @@ impl Tab {
         match &self.kind {
             TabKind::Table(t) => t.table.name.clone(),
             TabKind::Query(q) => format!("Consulta {}", q.n),
+            TabKind::Diagram(d) => format!("Diagrama {}", d.schema),
         }
     }
 }
@@ -188,6 +200,7 @@ enum Wait {
     Tables(String),
     Columns(String),
     Table(u64),
+    Diagram(u64),
     Page { tab: u64, offset: usize },
     Count(u64),
     Query { tab: u64, sql: String, base: usize, started: Instant },
@@ -436,6 +449,33 @@ impl Workspace {
         id
     }
 
+    /// Opens the diagram of a schema (its tab if it's open) and asks for its tables and keys. Its id.
+    pub fn open_diagram(&mut self, schema: &str) -> u64 {
+        if let Some(tab) = self.tabs.iter().find(|x| matches!(&x.kind, TabKind::Diagram(d) if d.schema == schema)) {
+            return tab.id;
+        }
+        self.next_tab += 1;
+        let id = self.next_tab;
+        self.tabs.push(Tab { id, kind: TabKind::Diagram(DiagramTab { schema: schema.into(), ..Default::default() }) });
+        self.load_diagram(id);
+        id
+    }
+
+    /// Asks again for what a diagram shows.
+    pub fn load_diagram(&mut self, tab: u64) {
+        let Some(d) = self.diagram_mut(tab) else { return };
+        d.error = None;
+        let schema = d.schema.clone();
+        self.ask(Lane::Meta, Request::Relations { schema }, Wait::Diagram(tab));
+    }
+
+    pub fn diagram_mut(&mut self, id: u64) -> Option<&mut DiagramTab> {
+        match &mut self.tabs.iter_mut().find(|t| t.id == id)?.kind {
+            TabKind::Diagram(d) => Some(d),
+            _ => None,
+        }
+    }
+
     /// Closes a tab; a query tab's draft goes with it.
     pub fn close_tab(&mut self, id: u64) {
         let Some(i) = self.index_of(id) else { return };
@@ -670,6 +710,7 @@ impl Workspace {
                 }
                 None => self.note(Notice::Info("No hay filas que exportar: ejecuta una consulta primero".into())),
             },
+            Some(TabKind::Diagram(_)) => self.note(Notice::Info("Un diagrama no tiene filas que exportar".into())),
             None => {}
         }
     }
@@ -698,6 +739,7 @@ impl Workspace {
                 };
                 Ok((Spec { source, format, file, label: title }, note))
             }
+            Some((TabKind::Diagram(_), _)) => Err("Un diagrama no tiene filas que guardar".into()),
             None => Err("No hay una pestaña abierta".into()),
         }
     }
@@ -744,6 +786,16 @@ impl Workspace {
                 t.error = None;
                 self.load_page(tab, 0);
                 self.count(tab);
+            }
+            (Wait::Diagram(tab), Ok(Output::Diagram(diagram))) => {
+                if let Some(d) = self.diagram_mut(tab) {
+                    d.diagram = Some(diagram);
+                }
+            }
+            (Wait::Diagram(tab), Err(e)) => {
+                if let Some(d) = self.diagram_mut(tab) {
+                    d.error = Some(e.msg);
+                }
             }
             (Wait::Page { tab, offset }, Ok(Output::Rows(rs))) => {
                 let Some(t) = self.table_mut(tab) else { return };

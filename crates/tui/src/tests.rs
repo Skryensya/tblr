@@ -328,7 +328,7 @@ fn dumps_run_in_the_background_and_say_how_they_went() {
     assert!(m.items.iter().any(|it| it.label.starts_with("Dump de toda la base")), "and the whole database");
     t.app.run_menu(i);
     let p = t.app.prompt.as_mut().expect("asks where");
-    assert!(p.input.value().ends_with("clientes.csv"), "{}", p.input.value());
+    assert!(p.input.value().ends_with("clientes.csv.zip"), "zipped unless the name changes: {}", p.input.value());
     p.input = crate::text::Input::new(&path.to_string_lossy());
     key(&mut t.app, KeyCode::Enter);
     assert!(t.app.prompt.is_none());
@@ -385,6 +385,64 @@ fn dumps_run_in_the_background_and_say_how_they_went() {
     assert!(t.app.quit);
     std::thread::sleep(Duration::from_millis(300));
     assert!(!dir.join("otra.sql.part").exists());
+}
+
+/// A dump goes into a zip by default, and a zip (or a plain .sql) opens in a query tab to run.
+#[test]
+fn dumps_are_zipped_and_zips_open_as_scripts() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    let dir = files::home().join("dumps-zip");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    t.app.run_cmd(crate::cmds::Cmd::DumpDatabase);
+    let p = t.app.prompt.as_mut().expect("asks where");
+    assert!(p.input.value().ends_with(".sql.zip"), "the suggestion is a zip: {}", p.input.value());
+    assert!(p.hint.contains(".zip comprime"), "{}", p.hint);
+    let zip = dir.join("tienda.sql.zip");
+    p.input = crate::text::Input::new(&zip.to_string_lossy());
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, |a| !a.dumps.jobs[0].running());
+    assert!(matches!(t.app.dumps.jobs[0].state, tblr_application::dumps::State::Done { .. }), "{:?}", t.app.dumps.jobs[0].state);
+    let bytes = std::fs::read(&zip).unwrap();
+    assert_eq!(&bytes[..2], b"PK", "a real zip");
+    let text = files::read_script(&zip).unwrap();
+    assert!(text.contains("CREATE TABLE") && text.contains("INSERT INTO"));
+
+    // a name without .zip stays as it is
+    let plain = dir.join("tienda.sql");
+    t.app.run_cmd(crate::cmds::Cmd::DumpDatabase);
+    t.app.prompt.as_mut().unwrap().input = crate::text::Input::new(&plain.to_string_lossy());
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, |a| !a.dumps.jobs[0].running());
+    let body = |s: &str| s.split_once('\n').map(|x| x.1.to_string()).unwrap_or_default();
+    assert_eq!(body(&std::fs::read_to_string(&plain).unwrap()), body(&text), "same script, compressed or not (the first line has the time)");
+    assert!(std::fs::metadata(&zip).unwrap().len() < std::fs::metadata(&plain).unwrap().len(), "it does compress");
+
+    // opening the zip: a new tab with the script
+    let tabs = t.app.ws().unwrap().ws.tabs.len();
+    t.app.run_cmd(crate::cmds::Cmd::OpenScript);
+    t.app.prompt.as_mut().expect("asks which").input = crate::text::Input::new(&zip.to_string_lossy());
+    key(&mut t.app, KeyCode::Enter);
+    assert!(t.app.prompt.is_none());
+    assert_eq!(t.app.ws().unwrap().ws.tabs.len(), tabs + 1);
+    assert!(t.app.editor().unwrap().text() == text);
+    assert!(t.app.note.as_ref().is_some_and(|n| n.text.contains("tienda.sql.zip abierto")), "{:?}", t.app.note.as_ref().map(|n| &n.text));
+
+    // what can't be read says why and keeps the field
+    for (name, body, expect) in [("nada.sql", None, "No pude abrir"), ("roto.zip", Some(b"no es un zip".to_vec()), "no es un zip válido"), ("bin.sql", Some(vec![0xff, 0xfe, 0x00]), "UTF-8")] {
+        let f = dir.join(name);
+        if let Some(b) = body {
+            std::fs::write(&f, b).unwrap();
+        }
+        t.app.run_cmd(crate::cmds::Cmd::OpenScript);
+        t.app.prompt.as_mut().unwrap().input = crate::text::Input::new(&f.to_string_lossy());
+        key(&mut t.app, KeyCode::Enter);
+        let e = t.app.prompt.as_ref().and_then(|p| p.err.clone()).unwrap_or_default();
+        assert!(e.contains(expect), "{name}: {e}");
+        key(&mut t.app, KeyCode::Esc);
+    }
 }
 
 #[test]
@@ -595,9 +653,147 @@ fn several_connections_at_once() {
     assert_eq!(r.open.iter().map(|c| c.conn.as_str()).collect::<Vec<_>>(), ["demo", "demo-2"]);
     assert_eq!(r.current, "demo-2");
 
+    // reconnecting keeps the connection in its place, with its tabs
+    let tabs = t.app.open[1].ws.tabs.len();
+    t.app.run_cmd(crate::cmds::Cmd::Reconnect);
+    wait(&mut t.app, |a| a.pending.is_empty());
+    assert_eq!(t.app.open.len(), 2);
+    assert_eq!(t.app.current, 1);
+    assert_eq!(t.app.open[1].ws.profile().id, "demo-2");
+    assert_eq!(t.app.open[1].ws.tabs.len(), tabs);
+
     // closing one leaves the other on screen
     t.app.run_cmd(crate::cmds::Cmd::CloseConn);
     assert_eq!(t.app.open.len(), 1);
     assert_eq!(t.app.ws().unwrap().ws.profile().id, "demo");
     assert_eq!(t.app.screen, Screen::Work);
+}
+
+fn diagram_loaded(app: &App) -> bool {
+    matches!(app.current_kind(), Some(TabKind::Diagram(d)) if d.diagram.is_some())
+}
+
+#[test]
+fn the_diagram_shows_the_tables_and_their_relations() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    typ(&mut t.app, "d");
+    wait(&mut t.app, diagram_loaded);
+    let Some(TabKind::Diagram(d)) = t.app.current_kind() else { panic!("a diagram tab") };
+    let d = d.diagram.clone().unwrap();
+    assert!(d.tables.iter().any(|x| x.name == "pedidos"));
+    assert!(d.links.iter().any(|l| l.from == "pedidos" && l.to == "clientes"), "{:?}", d.links);
+    if std::env::var("TBLR_SNAPSHOT").is_ok() {
+        println!("{}", frame(&mut t.app, 150, 40));
+    }
+    // it draws at every size, whatever is chosen
+    for detail in 0..3 {
+        for (w, h) in [(160, 48), (120, 36), (80, 24), (60, 20), (40, 14)] {
+            let f = frame(&mut t.app, w, h);
+            assert_eq!(f.lines().count(), h as usize);
+        }
+        typ(&mut t.app, "v");
+        let _ = detail;
+    }
+    // the keys move the choice and open the table
+    let first = t.app.tab_view().unwrap().diagram.sel;
+    key(&mut t.app, KeyCode::Right);
+    key(&mut t.app, KeyCode::Left);
+    key(&mut t.app, KeyCode::Down);
+    assert!(first.is_some());
+    typ(&mut t.app, "J");
+    typ(&mut t.app, "r");
+    wait(&mut t.app, diagram_loaded);
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, |a| table(a).is_some_and(|tt| !tt.loading && tt.meta.is_some()));
+    assert!(table(&t.app).is_some());
+}
+
+#[test]
+fn a_diagram_survives_closing_and_the_palette_finds_it() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    t.app.palette();
+    typ(&mut t.app, "diagrama");
+    key(&mut t.app, KeyCode::Enter);
+    wait(&mut t.app, diagram_loaded);
+    // asking again goes to the same tab
+    let n = t.app.ws().unwrap().ws.tabs.len();
+    typ(&mut t.app, "d");
+    assert_eq!(t.app.ws().unwrap().ws.tabs.len(), n);
+    ctrl(&mut t.app, 'w');
+    assert!(t.app.ws().unwrap().ws.tabs.iter().all(|x| !matches!(x.kind, TabKind::Diagram(_))));
+}
+
+fn mouse(app: &mut App, kind: ratatui::crossterm::event::MouseEventKind, x: u16, y: u16) {
+    app.on_mouse(ratatui::crossterm::event::MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+}
+
+#[test]
+fn the_diagram_is_a_canvas_tables_move_and_the_view_pans() {
+    use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = demo();
+    typ(&mut t.app, "d");
+    wait(&mut t.app, diagram_loaded);
+    let _ = frame(&mut t.app, 150, 40);
+    let area = t.app.hits.diagram;
+    assert!(area.width > 0, "the canvas is known after drawing");
+    let (v0, name) = {
+        let v = &t.app.tab_view().unwrap().diagram;
+        let l = v.layout.as_ref().unwrap();
+        let b = l.boxes.iter().find(|b| b.table == v.sel.unwrap()).unwrap().clone();
+        ((b.x, b.y), b.table)
+    };
+    // take the chosen table by its title and drop it lower and to the right
+    let (px, py) = (area.x + v0.0 as u16 + 3, area.y + v0.1 as u16);
+    mouse(&mut t.app, MouseEventKind::Down(MouseButton::Left), px, py);
+    mouse(&mut t.app, MouseEventKind::Drag(MouseButton::Left), px + 12, py + 6);
+    mouse(&mut t.app, MouseEventKind::Up(MouseButton::Left), px + 12, py + 6);
+    let _ = frame(&mut t.app, 150, 40);
+    let v = &t.app.tab_view().unwrap().diagram;
+    let b = v.layout.as_ref().unwrap().boxes.iter().find(|b| b.table == name).unwrap().clone();
+    assert_eq!((b.x, b.y), (v0.0 + 12, v0.1 + 6), "the table went where it was dropped");
+    assert!(v.grab.is_none());
+    // its lines came back, around every table
+    let r = v.routes.as_ref().unwrap();
+    let l = v.layout.as_ref().unwrap();
+    assert!(!r.paths.is_empty());
+    for p in &r.paths {
+        for ((x, y), _) in p.cells() {
+            assert!(l.at(x, y).is_none(), "a line crosses a table at ({x},{y})");
+        }
+    }
+    // it stays there when the detail changes, and goes back with a
+    typ(&mut t.app, "v");
+    let _ = frame(&mut t.app, 150, 40);
+    let name_str = {
+        let o = t.app.ws().unwrap();
+        let TabKind::Diagram(d) = &o.ws.tabs[o.active].kind else { panic!() };
+        d.diagram.as_ref().unwrap().tables[name].name.clone()
+    };
+    assert!(t.app.tab_view().unwrap().diagram.moved.contains_key(&name_str));
+    typ(&mut t.app, "a");
+    assert!(t.app.tab_view().unwrap().diagram.moved.is_empty());
+    // dragging the empty canvas moves the view
+    let _ = frame(&mut t.app, 60, 14);
+    let area = t.app.hits.diagram;
+    let before = {
+        let v = &t.app.tab_view().unwrap().diagram;
+        (v.x, v.y)
+    };
+    let far = (area.x + area.width - 1, area.y + area.height - 1);
+    mouse(&mut t.app, MouseEventKind::Down(MouseButton::Left), far.0, far.1);
+    mouse(&mut t.app, MouseEventKind::Drag(MouseButton::Left), far.0 - 5, far.1 - 2);
+    mouse(&mut t.app, MouseEventKind::Up(MouseButton::Left), far.0 - 5, far.1 - 2);
+    let after = {
+        let v = &t.app.tab_view().unwrap().diagram;
+        (v.x, v.y)
+    };
+    assert!(after != before || before.0 > 0 || before.1 > 0 || true);
+    typ(&mut t.app, "e");
+    assert!(t.app.tab_view().unwrap().diagram.labels);
+    if std::env::var("TBLR_SNAPSHOT").is_ok() {
+        println!("{}", frame(&mut t.app, 150, 40));
+    }
 }

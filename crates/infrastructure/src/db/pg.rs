@@ -196,6 +196,54 @@ impl Pg {
             .collect())
     }
 
+    /// The diagram of a schema: its tables with their columns, and the foreign keys between them.
+    pub async fn relations(&mut self, schema: &str) -> Result<tblr_domain::diagram::Diagram, DbErr> {
+        let s = E.literal(schema);
+        let kinds = "('r','p','v','m','f')";
+        let g = |r: &Row, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+        let tables = self
+            .rows(&format!(
+                "select c.relname, (c.relkind in ('v','m'))::text from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+                 where n.nspname = {s} and c.relkind in {kinds} order by c.relname"
+            ))
+            .await?
+            .iter()
+            .map(|r| (g(r, 0), g(r, 1) == "true"))
+            .collect();
+        let cols = self
+            .rows(&format!(
+                "select c.relname, a.attname, format_type(a.atttypid, a.atttypmod), \
+                 coalesce((select true from pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), false)::text \
+                 from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace \
+                 where n.nspname = {s} and c.relkind in {kinds} and a.attnum > 0 and not a.attisdropped order by c.relname, a.attnum"
+            ))
+            .await?
+            .iter()
+            .map(|r| (g(r, 0), g(r, 1), g(r, 2), g(r, 3) == "true"))
+            .collect();
+        let list = |keys: &str, rel: &str| {
+            format!(
+                "array_to_string(array(select a.attname from unnest(con.{keys}) with ordinality k(n, o) \
+                 join pg_attribute a on a.attrelid = con.{rel} and a.attnum = k.n order by k.o), '{}')",
+                super::LIST_SEP
+            )
+        };
+        let fks = self
+            .rows(&format!(
+                "select cl.relname, {}, ct.relname, {} from pg_constraint con \
+                 join pg_class cl on cl.oid = con.conrelid join pg_namespace nc on nc.oid = cl.relnamespace \
+                 join pg_class ct on ct.oid = con.confrelid join pg_namespace nt on nt.oid = ct.relnamespace \
+                 where con.contype = 'f' and nc.nspname = {s} and nt.nspname = {s} order by cl.relname, con.conname",
+                list("conkey", "conrelid"),
+                list("confkey", "confrelid")
+            ))
+            .await?
+            .iter()
+            .map(|r| (g(r, 0), g(r, 1), g(r, 2), g(r, 3)))
+            .collect();
+        Ok(super::diagram(tables, cols, fks))
+    }
+
     pub async fn table(&mut self, schema: &str, table: &str) -> Result<TableMeta, DbErr> {
         let reg = format!("{}::regclass", E.literal(&E.table(&super::table(schema, table))));
         let cols = self

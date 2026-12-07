@@ -208,6 +208,7 @@ impl App {
                 }
             }
             PromptKind::DumpFile { .. } | PromptKind::DumpDatabase { .. } => self.dump_prompt_done(p),
+            PromptKind::OpenScript => self.open_script_done(p),
             PromptKind::Phrase { phrase, action } => {
                 if v.trim() == phrase.as_str() {
                     if let Some(a) = action.take() {
@@ -407,6 +408,8 @@ impl App {
         match key.as_str() {
             "ctrl+k" => return self.palette(),
             "ctrl+w" => return self.run_cmd(Cmd::CloseTab),
+            "ctrl+o" => return self.run_cmd(Cmd::Reconnect),
+            "ctrl+d" => return self.run_cmd(Cmd::CloseConn),
             "f5" | "ctrl+e" | "ctrl+enter" => return self.run_cmd(Cmd::Run),
             "f6" => return self.run_cmd(Cmd::RunAll),
             "ctrl+x" => return self.run_cmd(Cmd::Explain),
@@ -419,6 +422,9 @@ impl App {
         }
         if focus == Focus::Editor && self.is_query_tab() {
             return self.editor_key(k);
+        }
+        if focus == Focus::Content && matches!(self.current_kind(), Some(TabKind::Diagram(_))) && self.diagram_key(&key) {
+            return;
         }
         // the keys of a list or a grid
         match key.as_str() {
@@ -433,6 +439,7 @@ impl App {
             "h" => return self.run_cmd(Cmd::History),
             "p" => return self.run_cmd(Cmd::Options),
             "b" => return self.run_cmd(Cmd::Databases),
+            "d" => return self.run_cmd(Cmd::Diagram),
             "]" => return self.run_cmd(Cmd::NextTab),
             "[" => return self.run_cmd(Cmd::PrevTab),
             "D" => return self.run_cmd(Cmd::Dumps),
@@ -458,7 +465,7 @@ impl App {
         let order: Vec<Focus> = match self.current_kind() {
             Some(TabKind::Query(_)) if has_rows => vec![Focus::Tree, Focus::Editor, Focus::Result],
             Some(TabKind::Query(_)) => vec![Focus::Tree, Focus::Editor],
-            Some(TabKind::Table(_)) => vec![Focus::Tree, Focus::Content],
+            Some(TabKind::Table(_)) | Some(TabKind::Diagram(_)) => vec![Focus::Tree, Focus::Content],
             None => vec![Focus::Tree],
         };
         let i = order.iter().position(|f| *f == self.focus()).unwrap_or(0) as i32;

@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod changes;
 pub mod connection;
 pub mod dialect;
+pub mod diagram;
 pub mod error;
 pub mod dump;
 pub mod export;

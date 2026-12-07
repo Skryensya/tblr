@@ -137,6 +137,25 @@ impl Demo {
             .collect()
     }
 
+    /// The diagram of the shop: every table with its columns and the keys between them.
+    pub fn relations(&mut self) -> Result<tblr_domain::diagram::Diagram, DbErr> {
+        let sep = super::LIST_SEP.to_string();
+        let (mut tables, mut cols, mut fks) = (Vec::new(), Vec::new(), Vec::new());
+        for t in self.tables()? {
+            let meta = self.table(&t.name)?;
+            for c in &meta.columns {
+                cols.push((t.name.clone(), c.name.clone(), c.data_type.clone(), c.pk));
+            }
+            for f in &meta.fks {
+                // the target reads table(column)
+                let (to, to_cols) = f.target.split_once('(').map(|(a, b)| (a.to_string(), b.trim_end_matches(')').to_string())).unwrap_or((f.target.clone(), String::new()));
+                fks.push((t.name.clone(), f.columns.replace(", ", &sep), to, to_cols.replace(", ", &sep)));
+            }
+            tables.push((t.name, t.view));
+        }
+        Ok(super::diagram(tables, cols, fks))
+    }
+
     pub fn table(&mut self, table: &str) -> Result<TableMeta, DbErr> {
         let q = Engine::Demo.quote(table);
         let mut meta = TableMeta::default();

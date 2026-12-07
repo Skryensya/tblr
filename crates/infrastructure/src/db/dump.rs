@@ -87,7 +87,7 @@ async fn run(ep: &Endpoint, tx: &Sender<Event>, job: u64, spec: &Spec, stop: &At
     let (rows, bytes) = (out.rows, out.bytes);
     match res {
         Ok(notes) => match out.finish() {
-            Ok(()) => Update::Done { rows, bytes, notes },
+            Ok(()) => Update::Done { rows, bytes: fs::metadata(&spec.file).map_or(bytes, |m| m.len()), notes },
             Err(e) => Update::Failed(e),
         },
         Err(Fail::Stopped) => {
@@ -104,8 +104,42 @@ async fn run(ep: &Endpoint, tx: &Sender<Event>, job: u64, spec: &Spec, stop: &At
 
 // ---- the file --------------------------------------------------------------- //
 
+/// Where the bytes go: the file as they are, or one entry of a zip (when the name ends in .zip).
+enum Sink {
+    Plain(BufWriter<File>),
+    Zip(zip::ZipWriter<BufWriter<File>>),
+}
+
+impl Sink {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        match self {
+            Sink::Plain(f) => f.write_all(b),
+            Sink::Zip(z) => z.write_all(b),
+        }
+    }
+
+    /// Closes it (the zip's directory goes at the end) and makes sure it is on the disk.
+    fn close(self) -> Result<(), String> {
+        let words = |e: &dyn std::fmt::Display| format!("No pude escribir el archivo: {e}");
+        let mut f = match self {
+            Sink::Plain(f) => f,
+            Sink::Zip(z) => z.finish().map_err(|e| words(&e))?,
+        };
+        f.flush().map_err(|e| words(&io_words(&e)))?;
+        f.get_ref().sync_all().map_err(|e| words(&io_words(&e)))
+    }
+}
+
+/// A file name ending in .zip is written compressed, with the name without it inside (tienda.sql.zip holds
+/// tienda.sql).
+fn zipped(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let stem = name.strip_suffix(".zip").or_else(|| name.strip_suffix(".ZIP"))?;
+    Some(if stem.is_empty() { "dump".into() } else { stem.to_string() })
+}
+
 struct Out {
-    file: Option<BufWriter<File>>,
+    file: Option<Sink>,
     part: PathBuf,
     path: PathBuf,
     bytes: u64,
@@ -139,7 +173,17 @@ impl Out {
                 format!("No pude crear {}: {}", part.display(), io_words(&e))
             }
         })?;
-        Ok(Out { file: Some(BufWriter::with_capacity(1 << 20, f)), part, path, bytes: 0, rows: 0 })
+        let f = BufWriter::with_capacity(1 << 20, f);
+        let sink = match zipped(&path) {
+            Some(inside) => {
+                let mut z = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
+                z.start_file(inside, opts).map_err(|e| format!("No pude crear el zip: {e}"))?;
+                Sink::Zip(z)
+            }
+            None => Sink::Plain(f),
+        };
+        Ok(Out { file: Some(sink), part, path, bytes: 0, rows: 0 })
     }
 
     fn write(&mut self, s: &str) -> Result<(), String> {
@@ -154,9 +198,8 @@ impl Out {
 
     /// The .part takes its name: never over a file that appeared meanwhile.
     fn finish(mut self) -> Result<(), String> {
-        if let Some(mut f) = self.file.take() {
-            f.flush().map_err(|e| format!("No pude escribir el archivo: {}", io_words(&e)))?;
-            f.get_ref().sync_all().map_err(|e| format!("No pude escribir el archivo: {}", io_words(&e)))?;
+        if let Some(f) = self.file.take() {
+            f.close()?;
         }
         match fs::hard_link(&self.part, &self.path) {
             Ok(()) => {

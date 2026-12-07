@@ -216,6 +216,40 @@ impl My {
             .collect())
     }
 
+    /// The diagram of a schema: its tables with their columns, and the foreign keys between them.
+    pub async fn relations(&mut self, schema: &str) -> Result<tblr_domain::diagram::Diagram, DbErr> {
+        let s = E.literal(schema);
+        let g = |r: &Row, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+        let tables = self
+            .rows(&format!("select table_name, (table_type = 'VIEW') from information_schema.tables where table_schema = {s} order by table_name"))
+            .await?
+            .iter()
+            .map(|r| (g(r, 0), g(r, 1) == "1"))
+            .collect();
+        let cols = self
+            .rows(&format!(
+                "select table_name, column_name, column_type, (column_key = 'PRI') from information_schema.columns \
+                 where table_schema = {s} order by table_name, ordinal_position"
+            ))
+            .await?
+            .iter()
+            .map(|r| (g(r, 0), g(r, 1), g(r, 2), g(r, 3) == "1"))
+            .collect();
+        let fks = self
+            .rows(&format!(
+                "select table_name, group_concat(column_name order by ordinal_position separator '{sep}'), referenced_table_name, \
+                 group_concat(referenced_column_name order by ordinal_position separator '{sep}') \
+                 from information_schema.key_column_usage where table_schema = {s} and referenced_table_schema = {s} \
+                 and referenced_table_name is not null group by table_name, constraint_name, referenced_table_name order by table_name, constraint_name",
+                sep = super::LIST_SEP
+            ))
+            .await?
+            .iter()
+            .map(|r| (g(r, 0), g(r, 1), g(r, 2), g(r, 3)))
+            .collect();
+        Ok(super::diagram(tables, cols, fks))
+    }
+
     pub async fn table(&mut self, schema: &str, table: &str) -> Result<TableMeta, DbErr> {
         let (s, t) = (E.literal(schema), E.literal(table));
         let mut meta = TableMeta::default();

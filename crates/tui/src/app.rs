@@ -137,6 +137,8 @@ pub struct TabView {
     /// A query tab's text.
     pub editor: Option<Editor>,
     pub saved_rev: u64,
+    /// A diagram tab's view.
+    pub diagram: crate::diagram::DiagramView,
     pub popup: Option<Popup>,
     /// The statement that just ran, tinted for a moment.
     pub flash: Option<(usize, usize, Instant)>,
@@ -213,7 +215,7 @@ impl Open {
     fn focus_for(&self, i: usize) -> Focus {
         match self.ws.tabs.get(i).map(|t| &t.kind) {
             Some(TabKind::Query(_)) => Focus::Editor,
-            Some(TabKind::Table(_)) => Focus::Content,
+            Some(TabKind::Table(_)) | Some(TabKind::Diagram(_)) => Focus::Content,
             None => Focus::Tree,
         }
     }
@@ -409,6 +411,8 @@ pub enum PromptKind {
     DumpFile { format: Format, table: Option<TableRef> },
     /// A whole database (in MySQL, this schema).
     DumpDatabase { schema: Option<String> },
+    /// A .sql or .zip to read into a new query tab.
+    OpenScript,
     Phrase { phrase: String, action: Option<Action> },
 }
 
@@ -436,6 +440,8 @@ pub struct Hits {
     pub tree_edge: u16,
     pub views: Vec<(Rect, View)>,
     pub grid: Rect,
+    /// The area a diagram is drawn in.
+    pub diagram: Rect,
     pub editor: Rect,
     pub result: Rect,
     pub conn_list: Rect,
@@ -859,6 +865,37 @@ impl App {
         }
     }
 
+    /// Opens the connection on screen again, in its place, with the same tabs and the same tab chosen. For a
+    /// connection the server dropped, or after the database changed under it. Asks first when something would be lost.
+    pub fn reconnect(&mut self) {
+        let Some(o) = self.ws() else { return };
+        let name = o.ws.profile().name.clone();
+        let warn = if o.ws.tx_open {
+            Some("Hay una transacción abierta: la base deshace lo que hiciste desde BEGIN.".to_string())
+        } else if o.unsaved() > 0 {
+            Some(format!("{} sin guardar se pierden.", cells(o.unsaved())))
+        } else {
+            None
+        };
+        let go: Action = Box::new(|a: &mut App| a.reconnect_now());
+        match warn {
+            Some(w) => self.modal = Some(Modal::danger(format!("¿Reconectar «{name}»?"), vec![w], "Reconectar", go)),
+            None => go(self),
+        }
+    }
+
+    fn reconnect_now(&mut self) {
+        let Some(o) = self.ws_mut() else { return };
+        o.save_drafts();
+        let rc = Self::resume_conn(o);
+        let profile = o.ws.profile().clone();
+        let old = o.ws.id();
+        let name = profile.name.clone();
+        let token = self.connect(profile, Purpose::Replace(old));
+        self.resuming.insert(token, rc);
+        self.say(format!("Reconectando «{name}»…"));
+    }
+
     fn drop_current(&mut self) {
         if self.current >= self.open.len() {
             return;
@@ -1019,7 +1056,7 @@ impl App {
             self.settings.save();
         }
         // a restart shows the one that showed; anything else shows what just opened
-        let show = resume.is_none() || self.resume_current == p.id || self.open.len() == 1;
+        let show = resume.is_none() || self.resume_current == p.id || self.open.len() == 1 || (matches!(purpose, Purpose::Replace(_)) && self.current == index);
         if show {
             self.current = index;
             self.screen = Screen::Work;
@@ -1434,35 +1471,37 @@ impl App {
         then(self);
     }
 
+    fn resume_conn(o: &Open) -> ResumeConn {
+        ResumeConn {
+            conn: o.ws.profile().id.clone(),
+            database: o.ws.profile().database.clone(),
+            tabs: o
+                .ws
+                .tabs
+                .iter()
+                .map(|t| match &t.kind {
+                    TabKind::Table(tt) => {
+                        let view = o.views.get(&t.id).map(|v| v.view.index()).unwrap_or(0) as u8;
+                        ResumeTab { schema: tt.table.schema.clone(), table: tt.table.name.clone(), view, draft: 0 }
+                    }
+                    TabKind::Query(q) => ResumeTab { schema: String::new(), table: String::new(), view: 0, draft: q.n },
+                    // a diagram has a schema and no table
+                    TabKind::Diagram(d) => ResumeTab { schema: d.schema.clone(), table: String::new(), view: 0, draft: 0 },
+                })
+                .collect(),
+            active: o.active,
+            expanded: o.ws.catalog.schemas.iter().filter(|s| s.expanded).map(|s| s.name.clone()).collect(),
+            focus: match o.focus {
+                Focus::Tree => 0,
+                Focus::Content => 1,
+                Focus::Editor => 2,
+                Focus::Result => 3,
+            },
+        }
+    }
+
     pub fn resume_state(&self) -> Resume {
-        let open = self
-            .open
-            .iter()
-            .map(|o| ResumeConn {
-                conn: o.ws.profile().id.clone(),
-                database: o.ws.profile().database.clone(),
-                tabs: o
-                    .ws
-                    .tabs
-                    .iter()
-                    .map(|t| match &t.kind {
-                        TabKind::Table(tt) => {
-                            let view = o.views.get(&t.id).map(|v| v.view.index()).unwrap_or(0) as u8;
-                            ResumeTab { schema: tt.table.schema.clone(), table: tt.table.name.clone(), view, draft: 0 }
-                        }
-                        TabKind::Query(q) => ResumeTab { schema: String::new(), table: String::new(), view: 0, draft: q.n },
-                    })
-                    .collect(),
-                active: o.active,
-                expanded: o.ws.catalog.schemas.iter().filter(|s| s.expanded).map(|s| s.name.clone()).collect(),
-                focus: match o.focus {
-                    Focus::Tree => 0,
-                    Focus::Content => 1,
-                    Focus::Editor => 2,
-                    Focus::Result => 3,
-                },
-            })
-            .collect();
+        let open = self.open.iter().map(Self::resume_conn).collect();
         Resume { open, current: self.ws().map(|o| o.ws.profile().id.clone()).unwrap_or_default() }
     }
 
@@ -1541,7 +1580,9 @@ fn restore(o: &mut Open, r: &ResumeConn) {
     let drafts: HashMap<u32, u64> = o.ws.tabs.iter().filter_map(|t| if let TabKind::Query(q) = &t.kind { Some((q.n, t.id)) } else { None }).collect();
     let mut order = Vec::new();
     for rt in &r.tabs {
-        if rt.table.is_empty() {
+        if rt.table.is_empty() && !rt.schema.is_empty() {
+            order.push(o.ws.open_diagram(&rt.schema));
+        } else if rt.table.is_empty() {
             if let Some(id) = drafts.get(&rt.draft) {
                 order.push(*id);
             }

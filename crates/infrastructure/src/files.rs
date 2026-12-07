@@ -432,6 +432,41 @@ pub fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (2..).map(|n| dir.join(format!("{stem}-{n}.{ext}"))).find(|p| !p.exists()).unwrap()
 }
 
+/// The most a script can weigh once read (it goes into an editor tab).
+const MAX_SCRIPT: u64 = 64 << 20;
+
+/// The text of a script file: a .sql as it is, or the .sql inside a .zip (the one entry ending in .sql, or the
+/// only one there is). Says why not when it can't, with how to fix it.
+pub fn read_script(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let shown = path.display();
+    let file = fs::File::open(path).map_err(|e| format!("No pude abrir {shown}: {e}"))?;
+    let is_zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let mut bytes = Vec::new();
+    let too_big = || format!("{shown} pesa más de {} MB: para eso usa la herramienta de tu motor (psql, mysql)", MAX_SCRIPT >> 20);
+    if is_zip {
+        let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| format!("{shown} no es un zip válido: {e}"))?;
+        let names: Vec<String> = (0..zip.len()).filter_map(|i| zip.by_index(i).ok().filter(|f| f.is_file()).and_then(|f| f.name().ok().map(|n| n.to_string()))).collect();
+        let pick = match names.iter().filter(|n| n.to_lowercase().ends_with(".sql")).collect::<Vec<_>>().as_slice() {
+            [one] => (*one).clone(),
+            [] if names.len() == 1 => names[0].clone(),
+            [] => return Err(format!("{shown} no tiene ningún .sql adentro")),
+            many => return Err(format!("{shown} tiene {} archivos .sql ({}): déjalo con uno solo", many.len(), many.iter().take(3).map(|n| n.as_str()).collect::<Vec<_>>().join(", "))),
+        };
+        let entry = zip.by_name(&pick).map_err(|e| format!("No pude leer {pick} del zip: {e}"))?;
+        if entry.size() > MAX_SCRIPT {
+            return Err(too_big());
+        }
+        entry.take(MAX_SCRIPT + 1).read_to_end(&mut bytes).map_err(|e| format!("No pude descomprimir {pick}: {e}"))?;
+    } else {
+        file.take(MAX_SCRIPT + 1).read_to_end(&mut bytes).map_err(|e| format!("No pude leer {shown}: {e}"))?;
+    }
+    if bytes.len() as u64 > MAX_SCRIPT {
+        return Err(too_big());
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{shown} no es texto UTF-8: ¿es un dump binario?"))
+}
+
 /// Writes an export to a file that doesn't exist yet: never overwrites.
 pub fn write_new(path: &Path, text: &str) -> Result<(), String> {
     use std::fs::OpenOptions;

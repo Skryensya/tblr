@@ -107,17 +107,22 @@ impl App {
             (None, Some(tab)) => match &tab.kind {
                 TabKind::Table(t) => t.table.name.clone(),
                 TabKind::Query(q) => format!("consulta-{}", q.n),
+                TabKind::Diagram(_) => {
+                    self.say("Un diagrama no tiene filas que guardar");
+                    return;
+                }
             },
             (None, None) => {
                 self.say("Abre una tabla o ejecuta una consulta primero");
                 return;
             }
         };
-        let path = files::free_path(&default_dir(), &stem, format.ext());
+        // compressed unless the name is changed to one without .zip
+        let path = files::free_path(&default_dir(), &stem, &format!("{}.zip", format.ext()));
         self.prompt = Some(Prompt {
             title: format!("Guardar como {}", format.label()),
             label: "Guardar en".into(),
-            hint: "⏎ empieza en segundo plano (D muestra cómo va) · esc no guarda · un archivo que ya existe no se toca".into(),
+            hint: "⏎ empieza en segundo plano (D muestra cómo va) · .zip comprime, sin .zip queda tal cual · un archivo que ya existe no se toca".into(),
             input: Input::new(&tilde(&path.to_string_lossy())),
             err: None,
             kind: PromptKind::DumpFile { format, table },
@@ -132,7 +137,7 @@ impl App {
         let spec = o.ws.database_spec(String::new(), mysql_schema.as_deref());
         let Source::Database { name, schemas } = &spec.source else { return };
         let today = files::local_time(files::now_secs()).chars().take(10).collect::<String>();
-        let path = files::free_path(&default_dir(), &format!("{name}-{today}"), "sql");
+        let path = files::free_path(&default_dir(), &format!("{name}-{today}"), "sql.zip");
         let what = match e {
             Engine::Postgres => format!("{} esquema{} de {name}", schemas.len(), if schemas.len() == 1 { "" } else { "s" }),
             _ => format!("la base {name}"),
@@ -141,12 +146,49 @@ impl App {
             title: format!("Dump de {name} (SQL)"),
             label: "Guardar en".into(),
             hint: format!(
-                "Estructura y datos de {what}: tablas, vistas, índices, llaves y secuencias. Sin funciones, triggers ni permisos · ⏎ empieza en segundo plano"
+                "Estructura y datos de {what}: tablas, vistas, índices, llaves y secuencias. Sin funciones, triggers ni permisos · .zip comprime, sin .zip queda tal cual · ⏎ empieza en segundo plano"
             ),
             input: Input::new(&tilde(&path.to_string_lossy())),
             err: None,
             kind: PromptKind::DumpDatabase { schema: mysql_schema },
         });
+    }
+
+    /// Asks which .sql or .zip to read.
+    pub fn ask_open_script(&mut self) {
+        if self.ws().is_none() {
+            self.say("Abre una conexión primero");
+            return;
+        }
+        let dir = format!("{}/", tilde(&default_dir().to_string_lossy()));
+        self.prompt = Some(Prompt {
+            title: "Abrir un script".into(),
+            label: "Archivo".into(),
+            hint: "Un .sql, o un .zip con un .sql adentro · se abre en una consulta nueva y F6 la ejecuta, preguntando antes si borra o cambia todo".into(),
+            input: Input::new(&dir),
+            err: None,
+            kind: PromptKind::OpenScript,
+        });
+    }
+
+    /// The field said which file: it opens in a new query tab, or the field stays open with why not.
+    pub fn open_script_done(&mut self, mut p: Prompt) {
+        let typed = p.input.value();
+        let path = PathBuf::from(untilde(typed.trim()));
+        match files::read_script(&path) {
+            Ok(text) => {
+                let n = tblr_domain::sql::statements(&text, self.engine()).len();
+                self.new_query(&text);
+                if let Some(ed) = self.editor() {
+                    ed.goto(0);
+                }
+                self.say_long(format!("{} abierto: {n} sentencia(s) · F6 las ejecuta", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            }
+            Err(e) => {
+                p.err = Some(e);
+                self.prompt = Some(p);
+            }
+        }
     }
 
     /// The field said where: it starts, or the field stays open with why not.

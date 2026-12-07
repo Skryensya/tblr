@@ -35,6 +35,8 @@ impl App {
                 self.settings.tree_width = self.tree_w;
                 self.settings.save();
             }
+            MouseEventKind::Drag(MouseButton::Left) => self.diagram_drag(x, y),
+            MouseEventKind::Up(MouseButton::Left) => self.diagram_release(),
             _ => {}
         }
     }
@@ -72,6 +74,8 @@ impl App {
             let t = &mut o.tree;
             t.top = (t.top as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
             t.sel = t.sel.clamp(t.top, (t.top + h.tree.height as usize).saturating_sub(1)).min(n.saturating_sub(1));
+        } else if inside(h.diagram, x, y) {
+            self.diagram_wheel(d, false);
         } else if inside(h.grid, x, y) || inside(h.result, x, y) {
             let row = o.grid().map(|(g, _, _)| {
                 g.move_by(d, 0);
@@ -275,6 +279,10 @@ impl App {
                 }
             }
             self.accept_suggestion();
+            return;
+        }
+        if inside(h.diagram, x, y) {
+            self.diagram_click(x, y, double);
             return;
         }
         let in_grid = inside(h.grid, x, y);

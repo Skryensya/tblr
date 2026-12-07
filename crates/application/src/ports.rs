@@ -2,6 +2,7 @@
 //! Keychain, files in ~/.tblr, the database drivers); the tests implement them in memory.
 
 use tblr_domain::catalog::{TableItem, TableMeta};
+use tblr_domain::diagram::Diagram;
 use tblr_domain::connection::{HostKey, Profile, ServerInfo};
 use tblr_domain::dump::{Spec, Update};
 use tblr_domain::error::DbErr;
@@ -83,6 +84,10 @@ pub enum Request {
     Columns {
         schema: String,
     },
+    /// Every table of a schema with its keys, and the foreign keys between them, for the diagram.
+    Relations {
+        schema: String,
+    },
     Databases,
     Count {
         sql: String,
@@ -108,6 +113,7 @@ pub enum Output {
     Tables(Vec<TableItem>),
     Table(TableMeta),
     Columns(Vec<(String, Vec<String>)>),
+    Diagram(Diagram),
     Databases(Vec<String>),
     Count(i64),
 }

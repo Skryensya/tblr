@@ -60,7 +60,7 @@ pub(crate) fn fill(buf: &mut Buffer, r: Rect, st: Style) {
 }
 
 /// A rounded pane with its title in the border: the accent when it has the focus, gray otherwise.
-fn pane(buf: &mut Buffer, r: Rect, title: &str, focused: bool) -> Rect {
+pub(crate) fn pane(buf: &mut Buffer, r: Rect, title: &str, focused: bool) -> Rect {
     let t = th();
     let col = if focused { t.accent } else { t.gray };
     let tst = if focused { accent_bold() } else { text().add_modifier(Modifier::BOLD) };
@@ -813,6 +813,7 @@ fn content(buf: &mut Buffer, app: &mut App, r: Rect, cursor: &mut Option<(u16, u
     match &o.ws.tabs[o.active].kind {
         TabKind::Table(t) => table_tab(buf, t, v, r, focus == Focus::Content, read_only, &mut hits),
         TabKind::Query(q) => *cursor = query_tab(buf, q, v, r, focus, engine, &mut hits),
+        TabKind::Diagram(d) => crate::diagram::draw(buf, d, v, r, focus == Focus::Content, &mut hits),
     }
     app.hits = hits;
 }
@@ -1284,7 +1285,7 @@ fn work_hints(app: &App) -> Vec<(String, String)> {
     match o.focus {
         Focus::Tree if o.tree.filtering => vec![h("⏎", "abrir"), h("esc", "borrar"), h("↑↓", "moverse")],
         Focus::Tree => {
-            let mut v = vec![h("↑↓", "moverse"), h("⏎", "abrir"), h("?", "teclas"), h("c", "conexiones"), h("/", "buscar"), h("n", "consulta")];
+            let mut v = vec![h("↑↓", "moverse"), h("⏎", "abrir"), h("?", "teclas"), h("c", "conexiones"), h("/", "buscar"), h("n", "consulta"), h("d", "diagrama")];
             if several {
                 v.push(h("{ }", "otra conexión"));
             }
@@ -1308,6 +1309,9 @@ fn work_hints(app: &App) -> Vec<(String, String)> {
         }
         Focus::Content | Focus::Result => {
             let id = o.active_id();
+            if id.and_then(|id| o.ws.tab(id)).is_some_and(|t| matches!(t.kind, TabKind::Diagram(_))) {
+                return vec![h("↑↓←→", "mover"), h("⏎", "abrir tabla"), h("s", "estructura"), h("v", "detalle"), h("e", "etiquetas"), h("a", "ordenar"), h("HJKL", "desplazar"), h("r", "recargar"), h("?", "teclas"), h("esc", "árbol")];
+            }
             let table = id.and_then(|id| o.ws.table(id));
             let data = table.is_some() && id.and_then(|id| o.views.get(&id)).map(|v| v.view).unwrap_or_default() == View::Data;
             let pending = table.is_some_and(|t| !t.changes.is_empty());

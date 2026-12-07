@@ -214,6 +214,11 @@ impl Client {
                 }
                 Ok(Output::Columns(out))
             }
+            Request::Relations { schema } => Ok(Output::Diagram(match self {
+                Client::Pg(c) => c.relations(schema).await?,
+                Client::My(c) => c.relations(schema).await?,
+                Client::Demo(c) => c.relations()?,
+            })),
             Request::Schemas { system } => Ok(Output::Schemas(match self {
                 Client::Pg(c) => c.schemas(*system).await?,
                 Client::My(c) => c.schemas(*system).await?,
@@ -252,6 +257,37 @@ impl Client {
             Client::Demo(_) => Engine::Demo,
         }
     }
+}
+
+/// Between the names of a key's columns in the catalogs' answers: invisible, and not a control character (those are
+/// taken out of everything that comes from the database).
+pub const LIST_SEP: char = '\u{2063}';
+
+/// A schema's diagram from what the catalogs say: its tables (name, is a view), their columns (table, name, type,
+/// is part of the primary key) and its foreign keys (table, columns, target, target columns), the column lists
+/// joined with LIST_SEP.
+pub fn diagram(tables: Vec<(String, bool)>, cols: Vec<(String, String, String, bool)>, fks: Vec<(String, String, String, String)>) -> tblr_domain::diagram::Diagram {
+    use tblr_domain::diagram::{Diagram, ErColumn, ErLink, ErTable};
+    let split = |s: &str| s.split(LIST_SEP).map(|c| clean(c)).collect::<Vec<String>>();
+    let mut d = Diagram::default();
+    for (name, view) in tables {
+        d.tables.push(ErTable { name: clean(&name), view, columns: Vec::new() });
+    }
+    for (t, name, ty, pk) in cols {
+        if let Some(table) = d.tables.iter_mut().find(|x| x.name == clean(&t)) {
+            table.columns.push(ErColumn { name: clean(&name), data_type: clean(&ty), pk, fk: false });
+        }
+    }
+    for (from, from_cols, to, to_cols) in fks {
+        let link = ErLink { from: clean(&from), from_cols: split(&from_cols), to: clean(&to), to_cols: split(&to_cols) };
+        if let Some(table) = d.tables.iter_mut().find(|x| x.name == link.from) {
+            for c in table.columns.iter_mut().filter(|c| link.from_cols.contains(&c.name)) {
+                c.fk = true;
+            }
+        }
+        d.links.push(link);
+    }
+    d.tidy()
 }
 
 /// Text from the database, safe to draw: no control characters (line breaks and tabs stay, the grid flattens them).
@@ -705,6 +741,50 @@ mod live {
             let msg = bad.err().unwrap();
             println!("{engine:?}: {msg}");
             assert!(msg.contains("túnel") || msg.contains("Desde 127.0.0.1") || msg.contains("No encuentro"), "{msg}");
+        }
+    }
+
+    /// The diagram of a schema: tables, their keys and the foreign keys between them, on both servers (composite
+    /// keys and a self reference included).
+    #[test]
+    fn live_relations() {
+        if std::env::var_os("TBLR_LIVE").is_none() {
+            return;
+        }
+        crate::files::test_home();
+        for engine in [Engine::Postgres, Engine::Mysql] {
+            let (_rt, rx, s) = connect_now(profile(engine), Some("secreto"));
+            let mut s = s.unwrap();
+            let schema = if engine == Engine::Postgres { "public" } else { "tienda" };
+            fn run(s: &mut Session, rx: &std::sync::mpsc::Receiver<Event>, sql: &str) {
+                let _ = ask(s, rx, Lane::Work, Request::Query { sql: sql.into(), cap: 10 });
+            }
+            let (s, rx) = (&mut s, &rx);
+            for t in ["er_linea", "er_orden", "er_cliente", "er_par"] {
+                run(s, rx, &format!("drop table if exists {t}"));
+            }
+            run(s, rx, "create table er_cliente (id int primary key, jefe int, nombre text, foreign key (jefe) references er_cliente (id))");
+            run(s, rx, "create table er_orden (id int primary key, cliente_id int not null, foreign key (cliente_id) references er_cliente (id))");
+            run(s, rx, "create table er_par (a int, b int, primary key (a, b))");
+            run(s, rx, "create table er_linea (orden_id int, a int, b int, primary key (orden_id), foreign key (orden_id) references er_orden (id), foreign key (a, b) references er_par (a, b))");
+            let out = ask(s, rx, Lane::Meta, Request::Relations { schema: schema.into() });
+            for t in ["er_linea", "er_orden", "er_cliente", "er_par"] {
+                run(s, rx, &format!("drop table if exists {t}"));
+            }
+            let Ok(Output::Diagram(d)) = out else { panic!("{engine:?}: {out:?}") };
+            let t = |n: &str| d.tables.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("{engine:?}: no {n} in {:?}", d.tables));
+            assert!(t("er_cliente").columns[0].pk && !t("er_cliente").columns[1].pk);
+            assert!(t("er_cliente").columns[1].fk, "{engine:?}: the self reference marks its column");
+            assert!(t("er_orden").columns[1].fk && !t("er_orden").columns[0].fk);
+            assert!(t("er_linea").columns.iter().filter(|c| c.fk).count() == 3, "{engine:?}");
+            let link = |from: &str, to: &str| d.links.iter().find(|l| l.from == from && l.to == to).unwrap_or_else(|| panic!("{engine:?}: no {from} -> {to} in {:?}", d.links));
+            assert_eq!(link("er_orden", "er_cliente").from_cols, ["cliente_id"]);
+            assert_eq!(link("er_orden", "er_cliente").to_cols, ["id"]);
+            assert_eq!(link("er_cliente", "er_cliente").from_cols, ["jefe"]);
+            assert_eq!(link("er_linea", "er_par").from_cols, ["a", "b"], "a composite key is one link");
+            assert_eq!(link("er_linea", "er_par").to_cols, ["a", "b"]);
+            assert_eq!(link("er_linea", "er_orden").from_cols, ["orden_id"]);
+            assert!(t("er_cliente").columns[2].data_type.contains("text"), "{engine:?}");
         }
     }
 
