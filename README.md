@@ -4,11 +4,43 @@ Tus bases MySQL y PostgreSQL en la terminal, directo o por SSH: explorar esquema
 
 Hecho con las decisiones de [`../tui-ux`](../tui-ux): se ve como gowa, rymus y gocal, se maneja con el teclado y también funciona con el ratón.
 
-## Cómo se ve
+## Qué hace en pantalla
 
-![tblr: una tabla de la base de ejemplo, su estructura y una consulta](docs/tour.gif)
+Cada función tiene su propia grabación. Todas usan la base de ejemplo (`tblr demo`, SQLite): ninguna toca una base tuya.
 
-Grabado con datos inventados; ver [tapes](tapes/README.md).
+### Tablas, estructura y DDL
+
+`⏎` abre una tabla. `v` cambia entre **Datos**, **Estructura** (tipos, nulos, valores por defecto, llaves), **Índices** y
+llaves foráneas, y su **DDL**.
+
+![Abrir una tabla y recorrer sus vistas hasta el DDL](docs/tablas.gif)
+
+### Escribir SQL
+
+`n` abre una consulta nueva. `ctrl e` ejecuta la sentencia bajo el cursor y `F6` todo el script. Sugiere tablas,
+columnas y palabras de SQL mientras escribes; `ctrl l` formatea y `ctrl x` explica con EXPLAIN.
+
+![Una consulta ejecutada con ctrl e](docs/consulta.gif)
+
+### El diagrama de un esquema
+
+`d` dibuja las tablas del esquema como cajas y sus llaves foráneas como líneas. Al elegir una tabla se resaltan sus
+relaciones; `v` cambia el detalle y `⏎` abre la tabla.
+
+![El diagrama del esquema de ejemplo](docs/diagrama.gif)
+
+### Filtrar y ordenar
+
+`f` escribe un WHERE, `o` ordena por la columna donde estás (o un clic en su encabezado). Arriba se ve qué filtro y qué
+orden están puestos.
+
+![Filtrar pedidos con id > 1 y ordenar por id](docs/filtrar.gif)
+
+### Ayuda
+
+`?` muestra todas las teclas, y `:` busca cualquier acción por su nombre.
+
+![Todas las teclas](docs/ayuda.gif)
 
 ## Qué hace
 
