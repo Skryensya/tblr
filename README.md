@@ -2,7 +2,7 @@
 
 Tus bases MySQL y PostgreSQL en la terminal, directo o por SSH: explorar esquemas y tablas, ver y editar filas, y escribir SQL con sugerencias. La base hace respetar tus permisos, y tblr los muestra antes de que intentes algo.
 
-Hecho con las decisiones de [`../tui-ux`](../tui-ux): se ve como gowa, rymus y gocal, se maneja con el teclado y también funciona con el ratón.
+Hecho con las decisiones de [`../tui-ux`](../tui-ux): se ve como wsp, rymus y lendar, se maneja con el teclado y también funciona con el ratón.
 
 ## Qué hace en pantalla
 
